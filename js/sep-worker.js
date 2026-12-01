@@ -3,21 +3,26 @@
 import * as ort from '../vendor/ort.webgpu.min.mjs';
 import { makeFFT } from './fft.js';
 
-const N_FFT = 6144, HOP = 1024, DIM_F = 3072, DIM_T = 256;
+const N_FFT = 6144, HOP = 1024, DIM_F = 3072;
 const COMP = 1.022;
-const CHUNK = HOP * (DIM_T - 1);
 const TRIM = N_FFT / 2;
-const GEN = CHUNK - 2 * TRIM;
-const NB = N_FFT / 2 + 1;
 
 const fft = makeFFT(N_FFT);
 const WIN = new Float64Array(N_FFT);
 for (let i = 0; i < N_FFT; i++) WIN[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N_FFT);
 
-// window-square overlap sum for the iSTFT (identical for every chunk)
-const OLA_LEN = N_FFT + HOP * (DIM_T - 1);
-const WSUM = new Float64Array(OLA_LEN);
-for (let t = 0; t < DIM_T; t++) for (let i = 0; i < N_FFT; i++) WSUM[t * HOP + i] += WIN[i] * WIN[i];
+// Segment length (frames per model run). The model accepts any length; phones use
+// shorter segments so each run needs far less memory. Same quality (tested).
+let DIM_T, CHUNK, GEN, OLA_LEN, WSUM;
+function setSegment(t) {
+  DIM_T = t;
+  CHUNK = HOP * (DIM_T - 1);
+  GEN = CHUNK - 2 * TRIM;
+  OLA_LEN = N_FFT + HOP * (DIM_T - 1);
+  WSUM = new Float64Array(OLA_LEN);
+  for (let k = 0; k < DIM_T; k++) for (let i = 0; i < N_FFT; i++) WSUM[k * HOP + i] += WIN[i] * WIN[i];
+}
+setSegment(256);
 
 let session = null;
 let backend = '';
@@ -131,7 +136,12 @@ async function tryCreate(ep, url) {
   return s;
 }
 
-async function init({ wasmPaths, preferGPU, threads, models }) {
+async function init({ wasmPaths, preferGPU, threads, models, segment }) {
+  setSegment(segment || 256);
+  try { // drop models from older app versions
+    const c = await caches.open(MODEL_CACHE);
+    for (const r of await c.keys()) if (!Object.values(models).includes(r.url)) await c.delete(r);
+  } catch (e) { /* ignore */ }
   if (wasmPaths) ort.env.wasm.wasmPaths = wasmPaths;
   ort.env.wasm.numThreads = threads || 1;
   const tries = [];

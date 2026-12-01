@@ -1,8 +1,9 @@
 import SignalsmithStretch from '../vendor/SignalsmithStretch.mjs';
 
 const SR = 44100;
-const MODEL_URL = new URL('../models/inst_hq3.onnx', import.meta.url).href;
-const MODEL_GPU_URL = new URL('../models/inst_hq3_fp16.onnx', import.meta.url).href;
+const MODEL_URL = new URL('../models/inst_hq3_dyn.onnx', import.meta.url).href;
+const MODEL_GPU_URL = new URL('../models/inst_hq3_dyn_fp16.onnx', import.meta.url).href;
+const IS_MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const VENDOR_URL = new URL('../vendor/', import.meta.url).href;
 
 const $ = (id) => document.getElementById(id);
@@ -215,7 +216,7 @@ let worker = null, workerReady = null;
 
 // Crash guard: if the page died while loading/running a backend last time
 // (e.g. a phone ran out of memory), don't try that backend again.
-const GUARD_KEY = 'rk-busy', LEVEL_KEY = 'rk-level';
+const GUARD_KEY = 'rk-busy', LEVEL_KEY = 'rk-level2';
 // 0 = GPU, 1 = CPU multi-thread, 2 = CPU single thread (lowest memory)
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
@@ -257,6 +258,7 @@ function startWorker() {
       worker.postMessage({
         cmd: 'init', wasmPaths: VENDOR_URL, preferGPU, threads,
         models: { gpu: MODEL_GPU_URL, cpu: MODEL_URL },
+        segment: IS_MOBILE ? 64 : 256,
       });
     });
   })();
@@ -514,7 +516,7 @@ function bind() {
 
 bind();
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 document.getElementById('appVersion').textContent = `v${APP_VERSION}`;
 // If an older cached copy of the app is running, clear the caches and reload once.
 (async () => {
