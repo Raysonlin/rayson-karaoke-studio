@@ -26,6 +26,7 @@ setSegment(256);
 
 let session = null;
 let backend = '';
+let gpuF16 = false;
 const MODEL_CACHE = 'rayson-model-v1';
 
 const bufR = new Float64Array(N_FFT), bufI = new Float64Array(N_FFT);
@@ -146,7 +147,10 @@ async function init({ wasmPaths, preferGPU, threads, models, segment }) {
   ort.env.wasm.numThreads = threads || 1;
   const tries = [];
   if (preferGPU && typeof navigator !== 'undefined' && navigator.gpu) {
-    try { if (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) tries.push('webgpu'); } catch (e) { /* no adapter */ }
+    try {
+      const ad = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      if (ad) { tries.push('webgpu'); gpuF16 = ad.features.has('shader-f16'); }
+    } catch (e) { /* no adapter */ }
   }
   tries.push('wasm');
   let lastErr;
@@ -154,7 +158,9 @@ async function init({ wasmPaths, preferGPU, threads, models, segment }) {
   for (const ep of tries) {
     try {
       self.postMessage({ type: 'stage', stage: 'try', backend: ep });
-      session = await tryCreate(ep, ep === 'webgpu' ? models.gpu : models.cpu);
+      // without shader-f16 the half-precision model would silently run on the CPU: use fp32 then
+      session = await tryCreate(ep, ep === 'webgpu' && gpuF16 ? models.gpu : models.cpu);
+      self.postMessage({ type: 'info', f16: ep === 'webgpu' && gpuF16 });
       backend = ep;
       // warm-up + sanity check on webgpu (some mobile GPUs produce NaNs)
       if (ep === 'webgpu') {

@@ -212,7 +212,7 @@ function drawPlayhead() {
 }
 
 // ---------------- model + separation ----------------
-let worker = null, workerReady = null;
+let worker = null, workerReady = null, gpuPrecision = '';
 
 // Crash guard: if the page died while loading/running a backend last time
 // (e.g. a phone ran out of memory), don't try that backend again.
@@ -251,6 +251,7 @@ function startWorker() {
         if (m.type === 'download') setStatus(dlLabel, m.p, `約 ${m.label === 'webgpu' ? 32 : 64} MB，下載後會存在裝置上，下次不用再下載`);
         else if (m.type === 'stage' && m.stage === 'try') { store.set(GUARD_KEY, m.backend); setStage(`${m.backend} 下載模型`); }
         else if (m.type === 'stage' && m.stage === 'session') { setStage(`${m.backend} 建立模型`); setStatus('載入模型…', null, ''); }
+        else if (m.type === 'info') gpuPrecision = m.f16 ? '' : '（相容模式）';
         else if (m.type === 'ready') resolve(m.backend);
         else if (m.type === 'error') { store.del(GUARD_KEY); reject(new Error(m.message)); }
       };
@@ -284,7 +285,7 @@ async function separate(job) {
   }
   store.del(GUARD_KEY);
   if (job !== state.jobId) return;
-  const engineName = backend === 'webgpu' ? 'GPU 加速' : (self.crossOriginIsolated ? 'CPU 多執行緒' : 'CPU');
+  const engineName = backend === 'webgpu' ? `GPU 加速${gpuPrecision}` : (self.crossOriginIsolated ? 'CPU 多執行緒' : 'CPU');
   const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const IOS_OTHER_BROWSER = IS_IOS && /CriOS|FxiOS|EdgiOS|OPiOS|Line\/|FBAN|Instagram/i.test(navigator.userAgent);
   const tip = backend === 'webgpu' ? '' : IOS_OTHER_BROWSER
@@ -295,6 +296,7 @@ async function separate(job) {
   store.set(GUARD_KEY, backend);
   const [L, R] = state.mix;
   const t0 = performance.now();
+  let first = null;
   const result = await new Promise((resolve) => {
     worker.onmessage = (e) => {
       const m = e.data;
@@ -302,8 +304,11 @@ async function separate(job) {
       if (m.type === 'progress') {
         setStage(`${backend} 分離 ${Math.round(m.p * 100)}%`);
         sepProgress = m.p; drawWave();
-        const el = (performance.now() - t0) / 1000;
-        const left = m.p > 0.02 ? el / m.p - el : null;
+        // estimate from the steady rate after the first segment (the first one includes warm-up)
+        const now = performance.now();
+        if (!first) first = { t: now, p: m.p };
+        const rate = m.p > first.p ? (m.p - first.p) / ((now - first.t) / 1000) : 0;
+        const left = rate > 0 ? (1 - m.p) / rate : null;
         setStatus('人聲分離中', m.p, `使用 ${engineName}` + (left != null ? `，大約還要 ${fmtTime(left)}` : '，正在估算時間…') + '，請保持畫面開啟' + tip);
       } else if (m.type === 'done') resolve([m.L, m.R]);
       else if (m.type === 'error') { setStatus('分離失敗', 0, m.message, 'error'); resolve(null); }
@@ -521,7 +526,7 @@ function bind() {
 
 bind();
 
-const APP_VERSION = '1.3.1';
+const APP_VERSION = '1.3.2';
 document.getElementById('appVersion').textContent = `v${APP_VERSION}`;
 // If an older cached copy of the app is running, clear the caches and reload once.
 (async () => {
