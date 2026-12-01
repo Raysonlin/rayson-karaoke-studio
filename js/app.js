@@ -212,7 +212,10 @@ function drawPlayhead() {
 }
 
 // ---------------- model + separation ----------------
-let worker = null, workerReady = null, gpuPrecision = '';
+let worker = null, workerReady = null, gpuPrecision = '', activeMode = 'auto';
+let sepNotes = [];
+const MODE_KEY = 'rk-mode';
+const userMode = () => store.get(MODE_KEY) || 'auto';
 
 // Crash guard: if the page died while loading/running a backend last time
 // (e.g. a phone ran out of memory), don't try that backend again.
@@ -243,21 +246,24 @@ function startWorker() {
     setStatus('準備人聲分離…', null, '');
     worker = new Worker(new URL('./sep-worker.js', import.meta.url), { type: 'module' });
     const level = +store.get(LEVEL_KEY) || 0;
-    const threads = self.crossOriginIsolated && level < 2 ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) : 1;
-    const preferGPU = level === 0;
+    let mode = userMode();
+    if (mode === 'auto') mode = ['auto', 'cpu', 'cpu1'][Math.min(2, level)];
+    activeMode = mode;
+    const threads = self.crossOriginIsolated && mode !== 'cpu1' ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) : 1;
     return await new Promise((resolve, reject) => {
       worker.onmessage = (e) => {
         const m = e.data;
         if (m.type === 'download') setStatus(dlLabel, m.p, `約 ${m.label === 'webgpu' ? 32 : 64} MB，下載後會存在裝置上，下次不用再下載`);
         else if (m.type === 'stage' && m.stage === 'try') { store.set(GUARD_KEY, m.backend); setStage(`${m.backend} 下載模型`); }
         else if (m.type === 'stage' && m.stage === 'session') { setStage(`${m.backend} 建立模型`); setStatus('載入模型…', null, ''); }
+        else if (m.type === 'note') sepNotes.push(m.text);
         else if (m.type === 'info') gpuPrecision = m.f16 ? '' : '（相容模式）';
         else if (m.type === 'ready') resolve(m.backend);
         else if (m.type === 'error') { store.del(GUARD_KEY); reject(new Error(m.message)); }
       };
       worker.onerror = (e) => { store.del(GUARD_KEY); reject(new Error(e.message || '背景工作啟動失敗')); };
       worker.postMessage({
-        cmd: 'init', wasmPaths: VENDOR_URL, preferGPU, threads,
+        cmd: 'init', wasmPaths: VENDOR_URL, mode, threads,
         models: { gpu: MODEL_GPU_URL, cpu: MODEL_URL },
         segment: IS_MOBILE ? 64 : 256,
       });
@@ -280,17 +286,18 @@ async function separate(job) {
   try {
     backend = await startWorker();
   } catch (e) {
-    setStatus('模型載入失敗', 0, String(e.message || e), 'error');
+    setStatus('無法使用這個處理方式', 0, String(e.message || e) + '，請在「處理方式」換一個試試', 'error');
     return;
   }
   store.del(GUARD_KEY);
   if (job !== state.jobId) return;
-  const engineName = backend === 'webgpu' ? `GPU 加速${gpuPrecision}` : (self.crossOriginIsolated && (+store.get(LEVEL_KEY) || 0) < 2 ? 'CPU 多執行緒' : 'CPU');
+  const engineName = backend === 'quick' ? '快速模式' : backend === 'webgpu' ? `GPU 加速${gpuPrecision}` : (self.crossOriginIsolated && activeMode !== 'cpu1' ? 'CPU 多執行緒' : 'CPU 單執行緒');
   const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const IOS_OTHER_BROWSER = IS_IOS && /CriOS|FxiOS|EdgiOS|OPiOS|Line\/|FBAN|Instagram/i.test(navigator.userAgent);
-  const tip = backend === 'webgpu' ? '' : IOS_OTHER_BROWSER
-    ? '。iPhone 上的 Chrome 等瀏覽器不能用 GPU，改用 Safari 開啟會快很多'
-    : IS_IOS ? '。更新到 iOS 26 以上的 Safari 可以用 GPU 加速，會快很多' : '';
+  const why = sepNotes.length ? `（${sepNotes[sepNotes.length - 1]}）` : '';
+  const tip = backend !== 'wasm' ? '' : IOS_OTHER_BROWSER
+    ? `${why}。iPhone 上的 Chrome 不能用 GPU，改用 Safari 或選「快速模式」會快很多`
+    : `${why}。覺得太慢，可以在下方「處理方式」改選 GPU 或快速模式`;
   setStatus('人聲分離中', 0, `使用 ${engineName}，處理期間請保持畫面開啟${tip}`);
   holdWake(true);
   store.set(GUARD_KEY, backend);
@@ -472,6 +479,22 @@ async function doExport() {
   $('exportBtn').disabled = false;
 }
 
+function restartSeparation() {
+  if (worker) { worker.terminate(); worker = null; }
+  workerReady = null; sepNotes = []; gpuPrecision = '';
+  store.del(GUARD_KEY);
+  if (!state.mix) return;
+  const pos = curPos();
+  state.jobId++;
+  state.inst = null; state.separated = false; sepProgress = 0;
+  drawWave();
+  setMixControlsEnabled(false);
+  resetExport();
+  applyGains(false);
+  loadIntoEngine(pos);
+  separate(state.jobId);
+}
+
 // ---------------- events ----------------
 function bind() {
   $('fileInput').addEventListener('change', (e) => { importFile(e.target.files[0]); e.target.value = ''; });
@@ -518,6 +541,13 @@ function bind() {
     });
   }
   $('exportBtn').addEventListener('click', doExport);
+  const modeSel = $('modeSel');
+  modeSel.value = userMode();
+  modeSel.addEventListener('change', () => {
+    store.set(MODE_KEY, modeSel.value);
+    store.set(LEVEL_KEY, '0');
+    restartSeparation();
+  });
   $('shareBtn').addEventListener('click', async () => {
     try { await navigator.share({ files: [new File([exportBlob], exportName, { type: exportBlob.type })], title: exportName }); } catch (e) { /* cancelled */ }
   });
@@ -529,7 +559,7 @@ function bind() {
 
 bind();
 
-const APP_VERSION = '1.3.3';
+const APP_VERSION = '1.4.0';
 document.getElementById('appVersion').textContent = `v${APP_VERSION}`;
 // If an older cached copy of the app is running, clear the caches and reload once.
 (async () => {

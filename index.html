@@ -71,6 +71,21 @@
     </div>
   </section>
 
+  <section class="card mode-card">
+    <div class="mode-row">
+      <label for="modeSel">處理方式</label>
+      <select id="modeSel">
+        <option value="auto">自動（建議）</option>
+        <option value="gpu16">GPU 加速・半精度（最快）</option>
+        <option value="gpu32">GPU 加速・全精度（相容性較好）</option>
+        <option value="cpu">CPU 多執行緒（較慢）</option>
+        <option value="cpu1">CPU 單執行緒（最省記憶體，最慢）</option>
+        <option value="quick">快速模式（幾秒完成，音質較差）</option>
+      </select>
+    </div>
+    <div class="mode-hint">換方式會重新分離目前這首歌。</div>
+  </section>
+
   <section id="keyCard" class="card hidden">
     <div class="card-title"><span class="num">01</span><span>調性</span><span class="en">KEY</span></div>
     <div class="key">

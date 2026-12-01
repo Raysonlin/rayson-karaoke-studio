@@ -27,6 +27,7 @@ setSegment(256);
 let session = null;
 let backend = '';
 let gpuF16 = false;
+let comp = 1.022;
 const MODEL_CACHE = 'rayson-model-v1';
 
 const bufR = new Float64Array(N_FFT), bufI = new Float64Array(N_FFT);
@@ -94,8 +95,8 @@ function istftStereo(out, dstL, dstR, dstOff, count) {
   for (let n = 0; n < count && dstOff + n < dstL.length; n++) {
     const j = p + TRIM + n;
     const w = Math.max(WSUM[j], 1e-8);
-    dstL[dstOff + n] = (olaL[j] / w) * COMP;
-    dstR[dstOff + n] = (olaR[j] / w) * COMP;
+    dstL[dstOff + n] = (olaL[j] / w) * comp;
+    dstR[dstOff + n] = (olaR[j] / w) * comp;
   }
 }
 
@@ -137,48 +138,81 @@ async function tryCreate(ep, url) {
   return s;
 }
 
-async function init({ wasmPaths, preferGPU, threads, models, segment }) {
+async function init({ wasmPaths, mode, threads, models, segment }) {
   setSegment(segment || 256);
   try { // drop models from older app versions
     const c = await caches.open(MODEL_CACHE);
     for (const r of await c.keys()) if (!Object.values(models).includes(r.url)) await c.delete(r);
   } catch (e) { /* ignore */ }
+  if (mode === 'quick') { backend = 'quick'; comp = 1; return 'quick'; }
+  comp = COMP;
   if (wasmPaths) ort.env.wasm.wasmPaths = wasmPaths;
   ort.env.wasm.numThreads = threads || 1;
-  const tries = [];
-  if (preferGPU && typeof navigator !== 'undefined' && navigator.gpu) {
-    try {
-      const ad = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-      if (ad) { tries.push('webgpu'); gpuF16 = ad.features.has('shader-f16'); }
-    } catch (e) { /* no adapter */ }
+  // plan: list of [executionProvider, modelUrl]
+  const plan = [];
+  const wantGPU = mode === 'auto' || mode === 'gpu16' || mode === 'gpu32';
+  if (wantGPU) {
+    let ad = null;
+    try { ad = navigator.gpu ? await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }) : null; } catch (e) { /* none */ }
+    if (ad) {
+      gpuF16 = ad.features.has('shader-f16');
+      // without shader-f16 the half-precision model would silently run on the CPU
+      if (mode === 'gpu16') plan.push(['webgpu', models.gpu, true]);
+      else if (mode === 'gpu32') plan.push(['webgpu', models.cpu, false]);
+      else plan.push(['webgpu', gpuF16 ? models.gpu : models.cpu, gpuF16]);
+    } else {
+      self.postMessage({ type: 'note', text: navigator.gpu ? '這個瀏覽器找不到可用的 GPU' : '這個瀏覽器不支援 WebGPU' });
+      if (mode !== 'auto') throw new Error(navigator.gpu ? '這個瀏覽器找不到可用的 GPU' : '這個瀏覽器不支援 WebGPU（GPU 加速）');
+    }
   }
-  tries.push('wasm');
+  if (mode === 'auto' || mode === 'cpu' || mode === 'cpu1') plan.push(['wasm', models.cpu, false]);
   let lastErr;
-  console.log('tries', tries.join(','), 'threads', ort.env.wasm.numThreads);
-  for (const ep of tries) {
+  for (const [ep, url, f16] of plan) {
     try {
       self.postMessage({ type: 'stage', stage: 'try', backend: ep });
-      // without shader-f16 the half-precision model would silently run on the CPU: use fp32 then
-      session = await tryCreate(ep, ep === 'webgpu' && gpuF16 ? models.gpu : models.cpu);
-      self.postMessage({ type: 'info', f16: ep === 'webgpu' && gpuF16 });
+      session = await tryCreate(ep, url);
+      self.postMessage({ type: 'info', f16 });
       backend = ep;
-      // warm-up + sanity check on webgpu (some mobile GPUs produce NaNs)
-      if (ep === 'webgpu') {
+      if (ep === 'webgpu') { // warm-up + sanity check (some mobile GPUs produce NaNs)
         const probe = new Float32Array(4 * DIM_F * DIM_T);
         for (let i = 0; i < probe.length; i++) probe[i] = Math.sin(i * 0.37) * 0.1;
         const r = await session.run({ input: new ort.Tensor('float32', probe, [1, 4, DIM_F, DIM_T]) });
         const d = r.output.data;
-        for (let i = 0; i < d.length; i += 997) if (!Number.isFinite(d[i])) throw new Error('webgpu NaN');
+        for (let i = 0; i < d.length; i += 997) if (!Number.isFinite(d[i])) throw new Error('GPU 計算結果異常');
       }
       return ep;
     } catch (e) {
       lastErr = e;
       if (session && session.release) { try { await session.release(); } catch (x) { /* ignore */ } }
       session = null;
-      console.log('backend failed', ep, e && e.message);
+      self.postMessage({ type: 'note', text: `${ep === 'webgpu' ? 'GPU' : 'CPU'} 啟動失敗：${(e && e.message) || e}`.slice(0, 160) });
     }
   }
   throw lastErr;
+}
+
+// Quick mode: classic centre-channel extraction in the STFT domain (no AI).
+// Removes what sits in the middle of the stereo image in the vocal range.
+function quickSeparate(inp, out) {
+  const plane = DIM_F * DIM_T;
+  const binHz = 44100 / N_FFT;
+  out.set(inp);
+  for (let k = 0; k < DIM_F; k++) {
+    const hz = k * binHz;
+    if (hz < 120 || hz > 9000) continue;
+    const edge = Math.min(1, (hz - 120) / 80, (9000 - hz) / 1500);
+    for (let t = 0; t < DIM_T; t++) {
+      const i = k * DIM_T + t;
+      const lr = inp[i], li = inp[plane + i], rr = inp[2 * plane + i], ri = inp[3 * plane + i];
+      const dr = lr - rr, di = li - ri, sr = lr + rr, si = li + ri;
+      const side = Math.sqrt(dr * dr + di * di), mid = Math.sqrt(sr * sr + si * si) + 1e-9;
+      let m = 1 - side / mid; if (m < 0) m = 0;
+      m = m * m * edge;
+      // subtract the centred component (half of the sum) from each channel
+      const cr = 0.5 * sr * m, ci = 0.5 * si * m;
+      out[i] = lr - cr; out[plane + i] = li - ci; out[2 * plane + i] = rr - cr; out[3 * plane + i] = ri - ci;
+    }
+  }
 }
 
 async function separate(L, R, onProgress) {
@@ -186,14 +220,20 @@ async function separate(L, R, onProgress) {
   const pad = GEN - (n % GEN);
   const instL = new Float32Array(n), instR = new Float32Array(n);
   const input = new Float32Array(4 * DIM_F * DIM_T);
+  const quickOut = backend === 'quick' ? new Float32Array(input.length) : null;
   const chunks = (n + pad) / GEN;
   const t0 = performance.now();
   for (let c = 0; c < chunks; c++) {
     const off = c * GEN;
     stftStereo(L, R, n, off, input);
-    const res = await session.run({ input: new ort.Tensor('float32', input, [1, 4, DIM_F, DIM_T]) });
-    istftStereo(res.output.data, instL, instR, off, GEN);
-    if (res.output.dispose) res.output.dispose();
+    if (backend === 'quick') {
+      quickSeparate(input, quickOut);
+      istftStereo(quickOut, instL, instR, off, GEN);
+    } else {
+      const res = await session.run({ input: new ort.Tensor('float32', input, [1, 4, DIM_F, DIM_T]) });
+      istftStereo(res.output.data, instL, instR, off, GEN);
+      if (res.output.dispose) res.output.dispose();
+    }
     onProgress((c + 1) / chunks, (performance.now() - t0) / 1000);
   }
   return [instL, instR];
