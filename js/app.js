@@ -215,21 +215,25 @@ let worker = null, workerReady = null;
 
 // Crash guard: if the page died while loading/running a backend last time
 // (e.g. a phone ran out of memory), don't try that backend again.
-const GUARD_KEY = 'rk-busy', NOGPU_KEY = 'rk-nogpu';
+const GUARD_KEY = 'rk-busy', LEVEL_KEY = 'rk-level';
+// 0 = GPU, 1 = CPU multi-thread, 2 = CPU single thread (lowest memory)
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* ignore */ } },
   del(k) { try { localStorage.removeItem(k); } catch (e) { /* ignore */ } },
 };
-let crashedBefore = false;
+const STAGE_KEY = 'rk-stage';
+let crashedBefore = false, crashStage = '';
 (() => {
   const busy = store.get(GUARD_KEY);
   if (busy) {
     crashedBefore = true;
-    if (busy === 'webgpu') store.set(NOGPU_KEY, '1');
+    crashStage = store.get(STAGE_KEY) || busy;
+    store.set(LEVEL_KEY, String(Math.min(2, (+store.get(LEVEL_KEY) || 0) + 1)));
     store.del(GUARD_KEY);
   }
 })();
+const setStage = (t) => store.set(STAGE_KEY, t);
 
 function startWorker() {
   if (workerReady) return workerReady;
@@ -237,14 +241,15 @@ function startWorker() {
     const dlLabel = '下載人聲分離模型（只有第一次需要）';
     setStatus('準備人聲分離…', null, '');
     worker = new Worker(new URL('./sep-worker.js', import.meta.url), { type: 'module' });
-    const threads = self.crossOriginIsolated ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) : 1;
-    const preferGPU = !store.get(NOGPU_KEY);
+    const level = +store.get(LEVEL_KEY) || 0;
+    const threads = self.crossOriginIsolated && level < 2 ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) : 1;
+    const preferGPU = level === 0;
     return await new Promise((resolve, reject) => {
       worker.onmessage = (e) => {
         const m = e.data;
         if (m.type === 'download') setStatus(dlLabel, m.p, `約 ${m.label === 'webgpu' ? 32 : 64} MB，下載後會存在裝置上，下次不用再下載`);
-        else if (m.type === 'stage' && m.stage === 'try') store.set(GUARD_KEY, m.backend);
-        else if (m.type === 'stage' && m.stage === 'session') setStatus('載入模型…', null, '');
+        else if (m.type === 'stage' && m.stage === 'try') { store.set(GUARD_KEY, m.backend); setStage(`${m.backend} 下載模型`); }
+        else if (m.type === 'stage' && m.stage === 'session') { setStage(`${m.backend} 建立模型`); setStatus('載入模型…', null, ''); }
         else if (m.type === 'ready') resolve(m.backend);
         else if (m.type === 'error') { store.del(GUARD_KEY); reject(new Error(m.message)); }
       };
@@ -288,6 +293,7 @@ async function separate(job) {
       const m = e.data;
       if (job !== state.jobId) return;
       if (m.type === 'progress') {
+        setStage(`${backend} 分離 ${Math.round(m.p * 100)}%`);
         sepProgress = m.p; drawWave();
         const el = (performance.now() - t0) / 1000;
         const left = m.p > 0.02 ? el / m.p - el : null;
@@ -344,7 +350,7 @@ async function importFile(file) {
   $('importCard').classList.add('hidden');
   setMixControlsEnabled(false);
   resetExport();
-  setStatus('讀取檔案中…', null, crashedBefore ? '上次處理到一半被瀏覽器關掉了，這次改用較省記憶體的方式。也可以先關掉其他分頁再試。' : '');
+  setStatus('讀取檔案中…', null, crashedBefore ? `上次在「${crashStage}」時被瀏覽器關掉，這次改用較省記憶體的方式。也可以先關掉其他分頁再試。` : '');
   try {
     state.mix = await decodeFile(file);
   } catch (e) {
@@ -507,6 +513,23 @@ function bind() {
 }
 
 bind();
+
+const APP_VERSION = '1.2.0';
+document.getElementById('appVersion').textContent = `v${APP_VERSION}`;
+// If an older cached copy of the app is running, clear the caches and reload once.
+(async () => {
+  if (location.protocol !== 'https:') return;
+  try {
+    const r = await fetch('version.json', { cache: 'no-store' });
+    const { v } = await r.json();
+    if (v !== APP_VERSION && !sessionStorage.getItem('rk-upd-' + v)) {
+      sessionStorage.setItem('rk-upd-' + v, '1');
+      for (const k of await caches.keys()) if (k.startsWith('rayson-studio-')) await caches.delete(k);
+      for (const reg of await navigator.serviceWorker.getRegistrations()) await reg.update();
+      location.reload();
+    }
+  } catch (e) { /* offline */ }
+})();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').then((reg) => {

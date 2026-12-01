@@ -1,13 +1,16 @@
-// Offline cache + cross-origin isolation headers (enables multi-threaded processing).
-const CACHE = 'rayson-studio-v2';
+// Offline fallback cache + cross-origin isolation headers (enables multi-threaded processing).
+const CACHE = 'rayson-studio-v3';
 const SHELL = [
   './', 'index.html', 'css/style.css', 'js/app.js', 'js/fft.js', 'js/sep-worker.js', 'js/encoders.js', 'js/encode-worker.js',
   'vendor/SignalsmithStretch.mjs', 'vendor/lamejs.mjs', 'vendor/ort.webgpu.min.mjs',
   'vendor/ort-wasm-simd-threaded.asyncify.mjs', 'vendor/ort-wasm-simd-threaded.asyncify.wasm',
-  'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png',
+  'manifest.webmanifest', 'version.json', 'icon.svg', 'icon-192.png', 'icon-512.png',
 ];
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE)
+    .then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' }))))
+    .catch(() => {})
+    .then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
   e.waitUntil((async () => {
@@ -26,21 +29,18 @@ function isolate(res) {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
-  if (url.pathname.endsWith('.onnx')) return; // model is cached by the app itself
+  if (url.pathname.endsWith('.onnx')) return; // the model is cached by the app itself
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
-    const hit = await cache.match(e.request, { ignoreSearch: true });
-    // network first for the page itself so updates show up, cache first for the rest
-    if (e.request.mode === 'navigate' || !hit) {
-      try {
-        const res = await fetch(e.request);
-        if (res.ok) cache.put(e.request, res.clone());
-        return isolate(res);
-      } catch (err) {
-        if (hit) return isolate(hit);
-        throw err;
-      }
+    // network first so updates always arrive; the cache is only the offline fallback
+    try {
+      const res = await fetch(e.request, { cache: 'no-cache' });
+      if (res.ok) cache.put(e.request, res.clone());
+      return isolate(res);
+    } catch (err) {
+      const hit = await cache.match(e.request, { ignoreSearch: true });
+      if (hit) return isolate(hit);
+      throw err;
     }
-    return isolate(hit);
   })());
 });
