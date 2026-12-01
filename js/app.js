@@ -216,7 +216,7 @@ let worker = null, workerReady = null, gpuPrecision = '';
 
 // Crash guard: if the page died while loading/running a backend last time
 // (e.g. a phone ran out of memory), don't try that backend again.
-const GUARD_KEY = 'rk-busy', LEVEL_KEY = 'rk-level2';
+const GUARD_KEY = 'rk-busy', LEVEL_KEY = 'rk-level3';
 // 0 = GPU, 1 = CPU multi-thread, 2 = CPU single thread (lowest memory)
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
@@ -285,7 +285,7 @@ async function separate(job) {
   }
   store.del(GUARD_KEY);
   if (job !== state.jobId) return;
-  const engineName = backend === 'webgpu' ? `GPU 加速${gpuPrecision}` : (self.crossOriginIsolated ? 'CPU 多執行緒' : 'CPU');
+  const engineName = backend === 'webgpu' ? `GPU 加速${gpuPrecision}` : (self.crossOriginIsolated && (+store.get(LEVEL_KEY) || 0) < 2 ? 'CPU 多執行緒' : 'CPU');
   const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const IOS_OTHER_BROWSER = IS_IOS && /CriOS|FxiOS|EdgiOS|OPiOS|Line\/|FBAN|Instagram/i.test(navigator.userAgent);
   const tip = backend === 'webgpu' ? '' : IOS_OTHER_BROWSER
@@ -296,13 +296,16 @@ async function separate(job) {
   store.set(GUARD_KEY, backend);
   const [L, R] = state.mix;
   const t0 = performance.now();
-  let first = null;
+  let first = null, segs = 0;
   const result = await new Promise((resolve) => {
     worker.onmessage = (e) => {
       const m = e.data;
       if (job !== state.jobId) return;
       if (m.type === 'progress') {
         setStage(`${backend} 分離 ${Math.round(m.p * 100)}%`);
+        // memory problems show up in the first segments; after that a closed page
+        // is just the person leaving, so stop treating it as a crash
+        if (++segs === 3) store.del(GUARD_KEY);
         sepProgress = m.p; drawWave();
         // estimate from the steady rate after the first segment (the first one includes warm-up)
         const now = performance.now();
@@ -526,7 +529,7 @@ function bind() {
 
 bind();
 
-const APP_VERSION = '1.3.2';
+const APP_VERSION = '1.3.3';
 document.getElementById('appVersion').textContent = `v${APP_VERSION}`;
 // If an older cached copy of the app is running, clear the caches and reload once.
 (async () => {
