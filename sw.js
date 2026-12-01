@@ -1,5 +1,5 @@
 // Offline cache + cross-origin isolation headers (enables multi-threaded processing).
-const CACHE = 'rayson-studio-v1';
+const CACHE = 'rayson-studio-v2';
 const SHELL = [
   './', 'index.html', 'css/style.css', 'js/app.js', 'js/fft.js', 'js/sep-worker.js', 'js/encoders.js', 'js/encode-worker.js',
   'vendor/SignalsmithStretch.mjs', 'vendor/lamejs.mjs', 'vendor/ort.webgpu.min.mjs',
@@ -7,7 +7,7 @@ const SHELL = [
   'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png',
 ];
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
   e.waitUntil((async () => {

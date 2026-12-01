@@ -21,7 +21,7 @@ for (let t = 0; t < DIM_T; t++) for (let i = 0; i < N_FFT; i++) WSUM[t * HOP + i
 
 let session = null;
 let backend = '';
-let timing = null;
+const MODEL_CACHE = 'rayson-model-v1';
 
 const bufR = new Float64Array(N_FFT), bufI = new Float64Array(N_FFT);
 const outR = new Float64Array(N_FFT), outI = new Float64Array(N_FFT);
@@ -33,14 +33,15 @@ function reflectIndex(i, n) {
 }
 
 // Stereo STFT of a CHUNK-long window -> model input [1,4,DIM_F,DIM_T]
-function stftStereo(L, R, off, input) {
+function stftStereo(L, R, n, off, input) {
   const plane = DIM_F * DIM_T;
   for (let t = 0; t < DIM_T; t++) {
     const s0 = t * HOP - N_FFT / 2;
     for (let i = 0; i < N_FFT; i++) {
-      const j = off + reflectIndex(s0 + i, CHUNK);
-      bufR[i] = L[j] * WIN[i];
-      bufI[i] = R[j] * WIN[i];
+      const k = off + reflectIndex(s0 + i, CHUNK) - TRIM; // virtual zero padding
+      const inside = k >= 0 && k < n;
+      bufR[i] = inside ? L[k] * WIN[i] : 0;
+      bufI[i] = inside ? R[k] * WIN[i] : 0;
     }
     fft(bufR, bufI, outR, outI);
     for (let k = 0; k < DIM_F; k++) {
@@ -84,7 +85,7 @@ function istftStereo(out, dstL, dstR, dstOff, count) {
     }
   }
   const p = N_FFT / 2;
-  for (let n = 0; n < count; n++) {
+  for (let n = 0; n < count && dstOff + n < dstL.length; n++) {
     const j = p + TRIM + n;
     const w = Math.max(WSUM[j], 1e-8);
     dstL[dstOff + n] = (olaL[j] / w) * COMP;
@@ -92,23 +93,58 @@ function istftStereo(out, dstL, dstR, dstOff, count) {
   }
 }
 
-async function init({ model, wasmBinary, wasmPaths, preferGPU, threads }) {
-  if (wasmBinary) ort.env.wasm.wasmBinary = wasmBinary;
+async function fetchModel(url, label) {
+  let cache = null;
+  try { cache = await caches.open(MODEL_CACHE); } catch (e) { /* no Cache API */ }
+  if (cache) {
+    const hit = await cache.match(url);
+    if (hit) return new Uint8Array(await hit.arrayBuffer());
+  }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`模型下載失敗（${res.status}）`);
+  const total = +res.headers.get('content-length') || 0;
+  const buf = new Uint8Array(total || 70e6);
+  const reader = res.body.getReader();
+  let got = 0, out = buf;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (got + value.length > out.length) { const nb = new Uint8Array((got + value.length) * 1.5); nb.set(out.subarray(0, got)); out = nb; }
+    out.set(value, got); got += value.length;
+    if (total) self.postMessage({ type: 'download', p: got / total, label });
+  }
+  const model = got === out.length ? out : out.slice(0, got);
+  if (cache) { try { await cache.put(url, new Response(model)); } catch (e) { /* quota */ } }
+  return model;
+}
+
+async function tryCreate(ep, url) {
+  let model = await fetchModel(url, ep);
+  self.postMessage({ type: 'stage', stage: 'session', backend: ep });
+  const s = await ort.InferenceSession.create(model, {
+    executionProviders: [ep],
+    graphOptimizationLevel: 'all',
+    enableCpuMemArena: false,
+    enableMemPattern: false,
+  });
+  model = null;
+  return s;
+}
+
+async function init({ wasmPaths, preferGPU, threads, models }) {
   if (wasmPaths) ort.env.wasm.wasmPaths = wasmPaths;
   ort.env.wasm.numThreads = threads || 1;
   const tries = [];
   if (preferGPU && typeof navigator !== 'undefined' && navigator.gpu) {
-    try { if (await navigator.gpu.requestAdapter()) tries.push('webgpu'); } catch (e) { /* no adapter */ }
+    try { if (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })) tries.push('webgpu'); } catch (e) { /* no adapter */ }
   }
   tries.push('wasm');
   let lastErr;
   console.log('tries', tries.join(','), 'threads', ort.env.wasm.numThreads);
   for (const ep of tries) {
     try {
-      session = await ort.InferenceSession.create(new Uint8Array(model), {
-        executionProviders: [ep],
-        graphOptimizationLevel: 'all',
-      });
+      self.postMessage({ type: 'stage', stage: 'try', backend: ep });
+      session = await tryCreate(ep, ep === 'webgpu' ? models.gpu : models.cpu);
       backend = ep;
       // warm-up + sanity check on webgpu (some mobile GPUs produce NaNs)
       if (ep === 'webgpu') {
@@ -121,6 +157,7 @@ async function init({ model, wasmBinary, wasmPaths, preferGPU, threads }) {
       return ep;
     } catch (e) {
       lastErr = e;
+      if (session && session.release) { try { await session.release(); } catch (x) { /* ignore */ } }
       session = null;
       console.log('backend failed', ep, e && e.message);
     }
@@ -131,26 +168,19 @@ async function init({ model, wasmBinary, wasmPaths, preferGPU, threads }) {
 async function separate(L, R, onProgress) {
   const n = L.length;
   const pad = GEN - (n % GEN);
-  const total = TRIM + n + pad + TRIM;
-  const mL = new Float32Array(total), mR = new Float32Array(total);
-  mL.set(L, TRIM); mR.set(R, TRIM);
-  const instL = new Float32Array(n + pad), instR = new Float32Array(n + pad);
+  const instL = new Float32Array(n), instR = new Float32Array(n);
   const input = new Float32Array(4 * DIM_F * DIM_T);
   const chunks = (n + pad) / GEN;
   const t0 = performance.now();
   for (let c = 0; c < chunks; c++) {
     const off = c * GEN;
-    const ta = performance.now();
-    stftStereo(mL, mR, off, input);
-    const tb = performance.now();
+    stftStereo(L, R, n, off, input);
     const res = await session.run({ input: new ort.Tensor('float32', input, [1, 4, DIM_F, DIM_T]) });
-    const tc = performance.now();
     istftStereo(res.output.data, instL, instR, off, GEN);
-    timing = [tb - ta, tc - tb, performance.now() - tc];
     if (res.output.dispose) res.output.dispose();
-    onProgress((c + 1) / chunks, (performance.now() - t0) / 1000, timing);
+    onProgress((c + 1) / chunks, (performance.now() - t0) / 1000);
   }
-  return [instL.subarray(0, n).slice(), instR.subarray(0, n).slice()];
+  return [instL, instR];
 }
 
 self.onmessage = async (ev) => {
@@ -160,8 +190,8 @@ self.onmessage = async (ev) => {
       const ep = await init(msg);
       self.postMessage({ type: 'ready', backend: ep });
     } else if (msg.cmd === 'run') {
-      const [iL, iR] = await separate(msg.L, msg.R, (p, secs, timing) =>
-        self.postMessage({ type: 'progress', p, secs, timing }));
+      const [iL, iR] = await separate(msg.L, msg.R, (p, secs) =>
+        self.postMessage({ type: 'progress', p, secs }));
       self.postMessage({ type: 'done', L: iL, R: iR }, [iL.buffer, iR.buffer]);
     }
   } catch (e) {

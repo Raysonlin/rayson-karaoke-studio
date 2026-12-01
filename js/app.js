@@ -2,8 +2,7 @@ import SignalsmithStretch from '../vendor/SignalsmithStretch.mjs';
 
 const SR = 44100;
 const MODEL_URL = new URL('../models/inst_hq3.onnx', import.meta.url).href;
-const MODEL_CACHE = 'rayson-model-v1';
-const MODEL_SIZE_MB = 64;
+const MODEL_GPU_URL = new URL('../models/inst_hq3_fp16.onnx', import.meta.url).href;
 const VENDOR_URL = new URL('../vendor/', import.meta.url).href;
 
 const $ = (id) => document.getElementById(id);
@@ -35,8 +34,10 @@ let readyPromise = null;
 async function ensureEngine() {
   if (readyPromise) return readyPromise;
   readyPromise = (async () => {
+    // iPhone: play through the silent switch like a music app
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { /* ignore */ }
     ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SR, latencyHint: 'playback' });
-    stretch = await SignalsmithStretch(ctx, { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [4] });
+    stretch = await SignalsmithStretch(ctx, { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [4] });
     splitter = ctx.createChannelSplitter(4);
     merger = ctx.createChannelMerger(2);
     gV = ctx.createGain(); gI = ctx.createGain();
@@ -212,45 +213,46 @@ function drawPlayhead() {
 // ---------------- model + separation ----------------
 let worker = null, workerReady = null;
 
-async function fetchModel(onProgress) {
-  let cache = null;
-  try { cache = await caches.open(MODEL_CACHE); } catch (e) { /* no Cache API */ }
-  if (cache) {
-    const hit = await cache.match(MODEL_URL);
-    if (hit) return await hit.arrayBuffer();
+// Crash guard: if the page died while loading/running a backend last time
+// (e.g. a phone ran out of memory), don't try that backend again.
+const GUARD_KEY = 'rk-busy', NOGPU_KEY = 'rk-nogpu';
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* ignore */ } },
+  del(k) { try { localStorage.removeItem(k); } catch (e) { /* ignore */ } },
+};
+let crashedBefore = false;
+(() => {
+  const busy = store.get(GUARD_KEY);
+  if (busy) {
+    crashedBefore = true;
+    if (busy === 'webgpu') store.set(NOGPU_KEY, '1');
+    store.del(GUARD_KEY);
   }
-  const res = await fetch(MODEL_URL);
-  if (!res.ok) throw new Error(`模型下載失敗（${res.status}）`);
-  const total = +res.headers.get('content-length') || MODEL_SIZE_MB * 1024 * 1024;
-  const reader = res.body.getReader();
-  const chunks = []; let got = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value); got += value.length;
-    onProgress(Math.min(1, got / total));
-  }
-  const buf = new Uint8Array(got); let o = 0;
-  for (const c of chunks) { buf.set(c, o); o += c.length; }
-  if (cache) { try { await cache.put(MODEL_URL, new Response(buf, { headers: { 'content-type': 'application/octet-stream' } })); } catch (e) { /* quota */ } }
-  return buf.buffer;
-}
+})();
 
 function startWorker() {
   if (workerReady) return workerReady;
   workerReady = (async () => {
-    setStatus('下載人聲分離模型（只有第一次需要）', 0, `約 ${MODEL_SIZE_MB} MB，下載後會存在裝置上`);
-    const model = await fetchModel((p) => setStatus('下載人聲分離模型（只有第一次需要）', p));
-    setStatus('載入模型…', null, '');
+    const dlLabel = '下載人聲分離模型（只有第一次需要）';
+    setStatus('準備人聲分離…', null, '');
     worker = new Worker(new URL('./sep-worker.js', import.meta.url), { type: 'module' });
     const threads = self.crossOriginIsolated ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) : 1;
+    const preferGPU = !store.get(NOGPU_KEY);
     return await new Promise((resolve, reject) => {
       worker.onmessage = (e) => {
-        if (e.data.type === 'ready') resolve(e.data.backend);
-        else if (e.data.type === 'error') reject(new Error(e.data.message));
+        const m = e.data;
+        if (m.type === 'download') setStatus(dlLabel, m.p, `約 ${m.label === 'webgpu' ? 32 : 64} MB，下載後會存在裝置上，下次不用再下載`);
+        else if (m.type === 'stage' && m.stage === 'try') store.set(GUARD_KEY, m.backend);
+        else if (m.type === 'stage' && m.stage === 'session') setStatus('載入模型…', null, '');
+        else if (m.type === 'ready') resolve(m.backend);
+        else if (m.type === 'error') { store.del(GUARD_KEY); reject(new Error(m.message)); }
       };
-      worker.onerror = (e) => reject(new Error(e.message || '背景工作啟動失敗'));
-      worker.postMessage({ cmd: 'init', model, wasmPaths: VENDOR_URL, preferGPU: true, threads }, [model]);
+      worker.onerror = (e) => { store.del(GUARD_KEY); reject(new Error(e.message || '背景工作啟動失敗')); };
+      worker.postMessage({
+        cmd: 'init', wasmPaths: VENDOR_URL, preferGPU, threads,
+        models: { gpu: MODEL_GPU_URL, cpu: MODEL_URL },
+      });
     });
   })();
   workerReady.catch(() => { workerReady = null; });
@@ -273,10 +275,12 @@ async function separate(job) {
     setStatus('模型載入失敗', 0, String(e.message || e), 'error');
     return;
   }
+  store.del(GUARD_KEY);
   if (job !== state.jobId) return;
   const engineName = backend === 'webgpu' ? 'GPU 加速' : (self.crossOriginIsolated ? 'CPU 多執行緒' : 'CPU');
   setStatus('人聲分離中', 0, `使用 ${engineName}，處理期間請保持畫面開啟`);
   holdWake(true);
+  store.set(GUARD_KEY, backend);
   const [L, R] = state.mix;
   const t0 = performance.now();
   const result = await new Promise((resolve) => {
@@ -291,8 +295,10 @@ async function separate(job) {
       } else if (m.type === 'done') resolve([m.L, m.R]);
       else if (m.type === 'error') { setStatus('分離失敗', 0, m.message, 'error'); resolve(null); }
     };
-    worker.postMessage({ cmd: 'run', L: L.slice(), R: R.slice() });
+    const cL = L.slice(), cR = R.slice();
+    worker.postMessage({ cmd: 'run', L: cL, R: cR }, [cL.buffer, cR.buffer]);
   });
+  store.del(GUARD_KEY);
   holdWake(false);
   if (!result || job !== state.jobId) return;
   state.inst = result;
@@ -338,7 +344,7 @@ async function importFile(file) {
   $('importCard').classList.add('hidden');
   setMixControlsEnabled(false);
   resetExport();
-  setStatus('讀取檔案中…', null, '');
+  setStatus('讀取檔案中…', null, crashedBefore ? '上次處理到一半被瀏覽器關掉了，這次改用較省記憶體的方式。也可以先關掉其他分頁再試。' : '');
   try {
     state.mix = await decodeFile(file);
   } catch (e) {
@@ -376,7 +382,7 @@ async function renderMix(onProgress) {
   // pitch shift offline with the same engine used for preview
   const tail = Math.round(SR * 1.0);
   const off = new OfflineAudioContext(4, n + tail, SR);
-  const node = await SignalsmithStretch(off, { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [4] });
+  const node = await SignalsmithStretch(off, { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [4] });
   await node.addBuffers([mL, mR, iL, iR]);
   // the node compensates its own latency when started at output time 0 (measured: < 2 ms offset)
   node.schedule({ output: 0, active: true, input: 0, rate: 1, semitones: state.semitones });
@@ -454,7 +460,11 @@ function bind() {
   drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); importFile(e.dataTransfer.files[0]); });
   $('changeBtn').addEventListener('click', () => $('fileInput').click());
 
-  $('playBtn').addEventListener('click', () => (state.playing ? pause() : play()));
+  $('playBtn').addEventListener('click', () => {
+    // resume inside the click itself: browsers only allow audio to start from a user gesture
+    if (ctx && ctx.state !== 'running') ctx.resume();
+    return state.playing ? pause() : play();
+  });
   $('backBtn').addEventListener('click', () => seek(curPos() - 10));
   $('fwdBtn').addEventListener('click', () => seek(curPos() + 10));
   const ww = $('waveWrap');
@@ -510,4 +520,4 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
 }
 
 // test hooks
-window.__app = { state, importFile, play, pause, setKey, doExport, get exportBlob() { return exportBlob; } };
+window.__app = { get master() { return master; }, get stretch() { return stretch; }, get splitter() { return splitter; }, get gV() { return gV; }, get ctx() { return ctx; }, state, importFile, play, pause, setKey, doExport, get exportBlob() { return exportBlob; } };
