@@ -1,0 +1,14 @@
+{
+  "name": "伴奏工作室 · Rayson Music",
+  "short_name": "伴奏工作室",
+  "description": "消人聲、轉調、高音質匯出",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#26262a",
+  "theme_color": "#26262a",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

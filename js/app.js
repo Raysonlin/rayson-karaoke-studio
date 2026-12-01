@@ -1,0 +1,513 @@
+import SignalsmithStretch from '../vendor/SignalsmithStretch.mjs';
+
+const SR = 44100;
+const MODEL_URL = new URL('../models/inst_hq3.onnx', import.meta.url).href;
+const MODEL_CACHE = 'rayson-model-v1';
+const MODEL_SIZE_MB = 64;
+const VENDOR_URL = new URL('../vendor/', import.meta.url).href;
+
+const $ = (id) => document.getElementById(id);
+const fmtTime = (s) => {
+  s = Math.max(0, s || 0);
+  const m = Math.floor(s / 60), r = Math.floor(s % 60);
+  return `${m}:${String(r).padStart(2, '0')}`;
+};
+
+const state = {
+  name: '',
+  mix: null,          // [L, R] Float32Array
+  inst: null,         // [L, R] instrumental (after separation)
+  duration: 0,
+  separated: false,
+  semitones: 0,
+  voc: 0,             // 0..1
+  instVol: 1,         // 0..1
+  playing: false,
+  pos: 0,
+  format: 'wav24',
+  jobId: 0,
+};
+
+// ---------------- audio engine ----------------
+let ctx = null, stretch = null, splitter, gV, gI, merger, master;
+let readyPromise = null;
+
+async function ensureEngine() {
+  if (readyPromise) return readyPromise;
+  readyPromise = (async () => {
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SR, latencyHint: 'playback' });
+    stretch = await SignalsmithStretch(ctx, { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [4] });
+    splitter = ctx.createChannelSplitter(4);
+    merger = ctx.createChannelMerger(2);
+    gV = ctx.createGain(); gI = ctx.createGain();
+    master = ctx.createGain();
+    stretch.connect(splitter);
+    // channels 0,1 = original mix ; 2,3 = instrumental
+    // out = voc * mix + (inst - voc) * instrumental
+    const gVL = ctx.createGain(), gVR = ctx.createGain(), gIL = ctx.createGain(), gIR = ctx.createGain();
+    splitter.connect(gVL, 0); splitter.connect(gVR, 1); splitter.connect(gIL, 2); splitter.connect(gIR, 3);
+    gV.gain.value = 0; gI.gain.value = 0;
+    // drive the four gains from two control gains via AudioParam connections
+    const one = ctx.createConstantSource(); one.start();
+    for (const g of [gVL, gVR, gIL, gIR]) g.gain.value = 0;
+    one.connect(gV); one.connect(gI);
+    gV.connect(gVL.gain); gV.connect(gVR.gain); gI.connect(gIL.gain); gI.connect(gIR.gain);
+    gVL.connect(merger, 0, 0); gIL.connect(merger, 0, 0);
+    gVR.connect(merger, 0, 1); gIR.connect(merger, 0, 1);
+    merger.connect(master); master.connect(ctx.destination);
+    applyGains(true);
+  })();
+  return readyPromise;
+}
+
+function mixGains() {
+  if (!state.separated) return { a: 1, b: 0 };
+  return { a: state.voc, b: state.instVol - state.voc };
+}
+
+function applyGains(instant) {
+  if (!ctx) return;
+  const { a, b } = mixGains();
+  const t = ctx.currentTime;
+  for (const [g, v] of [[gV, a], [gI, b]]) {
+    g.gain.cancelScheduledValues(t);
+    if (instant) g.gain.setValueAtTime(v, t); else g.gain.setTargetAtTime(v, t, 0.03);
+  }
+}
+
+async function loadIntoEngine(keepPos) {
+  await ensureEngine();
+  const [mL, mR] = state.mix;
+  const [iL, iR] = state.inst || state.mix;
+  await stretch.dropBuffers();
+  await stretch.addBuffers([mL, mR, iL, iR]);
+  if (state.playing) {
+    state.pos = keepPos;
+    stretch.schedule({ active: true, input: keepPos, rate: 1, semitones: state.semitones });
+    setAnchor();
+  }
+}
+
+let anchorCtx = 0, anchorPos = 0, raf = 0;
+function curPos() {
+  return state.playing && ctx ? anchorPos + (ctx.currentTime - anchorCtx) : state.pos;
+}
+function setAnchor() { anchorPos = state.pos; anchorCtx = ctx ? ctx.currentTime : 0; }
+function tick() {
+  if (!state.playing) return;
+  state.pos = curPos();
+  if (state.pos >= state.duration - 0.02) { pause(); state.pos = 0; }
+  drawPlayhead();
+  raf = requestAnimationFrame(tick);
+}
+
+async function play() {
+  await ensureEngine();
+  if (ctx.state !== 'running') await ctx.resume();
+  if (state.pos >= state.duration - 0.05) state.pos = 0;
+  stretch.schedule({ active: true, input: state.pos, rate: 1, semitones: state.semitones });
+  setAnchor();
+  state.playing = true;
+  updatePlayIcon();
+  cancelAnimationFrame(raf); raf = requestAnimationFrame(tick);
+}
+function pause() {
+  if (state.playing) state.pos = Math.min(curPos(), state.duration);
+  if (stretch) stretch.schedule({ active: false });
+  state.playing = false;
+  cancelAnimationFrame(raf);
+  updatePlayIcon();
+}
+function seek(t) {
+  state.pos = Math.max(0, Math.min(state.duration, t));
+  if (state.playing && stretch) { stretch.schedule({ active: true, input: state.pos, rate: 1, semitones: state.semitones }); setAnchor(); }
+  drawPlayhead();
+}
+
+// ---------------- UI wiring ----------------
+function updatePlayIcon() {
+  $('icPlay').classList.toggle('hidden', state.playing);
+  $('icPause').classList.toggle('hidden', !state.playing);
+  $('playBtn').setAttribute('aria-label', state.playing ? '暫停' : '播放');
+}
+
+function setStatus(text, pct, note, kind) {
+  $('statusText').textContent = text;
+  $('statusPct').textContent = pct == null ? '' : `${Math.round(pct * 100)}%`;
+  $('statusBar').style.width = `${Math.round((pct || 0) * 100)}%`;
+  if (note !== undefined) $('statusNote').textContent = note;
+  $('statusBox').classList.toggle('done', kind === 'done');
+  $('statusBox').classList.toggle('error', kind === 'error');
+}
+
+function setRangeFill(el) { el.style.setProperty('--p', `${el.value}%`); }
+
+function setMixControlsEnabled(on) {
+  for (const id of ['vocVol', 'instVol']) $(id).disabled = !on;
+  for (const b of document.querySelectorAll('#presets .chip')) b.disabled = !on;
+  $('mixNote').textContent = on
+    ? '拖動滑桿即時試聽，匯出時會照目前的比例混音。'
+    : '人聲分離完成後就能調整，分離期間先播放原曲。';
+  markPreset();
+}
+
+function markPreset() {
+  const v = Math.round(state.voc * 100), i = Math.round(state.instVol * 100);
+  for (const b of document.querySelectorAll('#presets .chip')) {
+    b.classList.toggle('on', state.separated && +b.dataset.v === v && +b.dataset.i === i);
+  }
+}
+
+function updateKeyUI() {
+  const s = state.semitones;
+  $('keyNum').textContent = s > 0 ? `+${s}` : `${s}`;
+  $('keyLabel').textContent = s === 0 ? '原調' : s > 0 ? `升 ${s} 個半音` : `降 ${-s} 個半音`;
+}
+
+function setKey(s) {
+  state.semitones = Math.max(-12, Math.min(12, s));
+  updateKeyUI();
+  if (stretch && state.playing) stretch.schedule({ semitones: state.semitones });
+  else if (stretch) stretch.schedule({ active: false, semitones: state.semitones });
+  resetExport();
+}
+
+// waveform
+let peaks = null;
+function computePeaks() {
+  const w = 600, [L, R] = state.mix, n = L.length, step = Math.max(1, Math.floor(n / w));
+  peaks = new Float32Array(w);
+  for (let x = 0; x < w; x++) {
+    let m = 0;
+    const s = x * step, e = Math.min(n, s + step);
+    for (let i = s; i < e; i += 4) { const v = Math.abs(L[i]) + Math.abs(R[i]); if (v > m) m = v; }
+    peaks[x] = m / 2;
+  }
+}
+let sepProgress = 0;
+function drawWave() {
+  const c = $('wave'), dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight;
+  if (!W) return;
+  c.width = W * dpr; c.height = H * dpr;
+  const g = c.getContext('2d'); g.scale(dpr, dpr);
+  g.clearRect(0, 0, W, H);
+  if (!peaks) return;
+  const bw = 2, gap = 1, bars = Math.floor(W / (bw + gap));
+  let max = 0; for (const p of peaks) max = Math.max(max, p);
+  for (let b = 0; b < bars; b++) {
+    const p = peaks[Math.floor((b / bars) * peaks.length)] / (max || 1);
+    const h = Math.max(2, p * (H - 10));
+    const x = b * (bw + gap);
+    g.fillStyle = (b / bars) <= sepProgress ? '#c7a56b' : '#5a5850';
+    g.fillRect(x, (H - h) / 2, bw, h);
+  }
+}
+function drawPlayhead() {
+  const W = $('waveWrap').clientWidth;
+  $('playhead').style.transform = `translateX(${(state.pos / (state.duration || 1)) * W}px)`;
+  $('tCur').textContent = fmtTime(state.pos);
+}
+
+// ---------------- model + separation ----------------
+let worker = null, workerReady = null;
+
+async function fetchModel(onProgress) {
+  let cache = null;
+  try { cache = await caches.open(MODEL_CACHE); } catch (e) { /* no Cache API */ }
+  if (cache) {
+    const hit = await cache.match(MODEL_URL);
+    if (hit) return await hit.arrayBuffer();
+  }
+  const res = await fetch(MODEL_URL);
+  if (!res.ok) throw new Error(`模型下載失敗（${res.status}）`);
+  const total = +res.headers.get('content-length') || MODEL_SIZE_MB * 1024 * 1024;
+  const reader = res.body.getReader();
+  const chunks = []; let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value); got += value.length;
+    onProgress(Math.min(1, got / total));
+  }
+  const buf = new Uint8Array(got); let o = 0;
+  for (const c of chunks) { buf.set(c, o); o += c.length; }
+  if (cache) { try { await cache.put(MODEL_URL, new Response(buf, { headers: { 'content-type': 'application/octet-stream' } })); } catch (e) { /* quota */ } }
+  return buf.buffer;
+}
+
+function startWorker() {
+  if (workerReady) return workerReady;
+  workerReady = (async () => {
+    setStatus('下載人聲分離模型（只有第一次需要）', 0, `約 ${MODEL_SIZE_MB} MB，下載後會存在裝置上`);
+    const model = await fetchModel((p) => setStatus('下載人聲分離模型（只有第一次需要）', p));
+    setStatus('載入模型…', null, '');
+    worker = new Worker(new URL('./sep-worker.js', import.meta.url), { type: 'module' });
+    const threads = self.crossOriginIsolated ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) : 1;
+    return await new Promise((resolve, reject) => {
+      worker.onmessage = (e) => {
+        if (e.data.type === 'ready') resolve(e.data.backend);
+        else if (e.data.type === 'error') reject(new Error(e.data.message));
+      };
+      worker.onerror = (e) => reject(new Error(e.message || '背景工作啟動失敗'));
+      worker.postMessage({ cmd: 'init', model, wasmPaths: VENDOR_URL, preferGPU: true, threads }, [model]);
+    });
+  })();
+  workerReady.catch(() => { workerReady = null; });
+  return workerReady;
+}
+
+let wakeLock = null;
+async function holdWake(on) {
+  try {
+    if (on && 'wakeLock' in navigator && !wakeLock) wakeLock = await navigator.wakeLock.request('screen');
+    if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+  } catch (e) { /* ignore */ }
+}
+
+async function separate(job) {
+  let backend;
+  try {
+    backend = await startWorker();
+  } catch (e) {
+    setStatus('模型載入失敗', 0, String(e.message || e), 'error');
+    return;
+  }
+  if (job !== state.jobId) return;
+  const engineName = backend === 'webgpu' ? 'GPU 加速' : (self.crossOriginIsolated ? 'CPU 多執行緒' : 'CPU');
+  setStatus('人聲分離中', 0, `使用 ${engineName}，處理期間請保持畫面開啟`);
+  holdWake(true);
+  const [L, R] = state.mix;
+  const t0 = performance.now();
+  const result = await new Promise((resolve) => {
+    worker.onmessage = (e) => {
+      const m = e.data;
+      if (job !== state.jobId) return;
+      if (m.type === 'progress') {
+        sepProgress = m.p; drawWave();
+        const el = (performance.now() - t0) / 1000;
+        const left = m.p > 0.02 ? el / m.p - el : null;
+        setStatus('人聲分離中', m.p, `使用 ${engineName}` + (left != null ? `，大約還要 ${fmtTime(left)}` : '，正在估算時間…') + '，請保持畫面開啟');
+      } else if (m.type === 'done') resolve([m.L, m.R]);
+      else if (m.type === 'error') { setStatus('分離失敗', 0, m.message, 'error'); resolve(null); }
+    };
+    worker.postMessage({ cmd: 'run', L: L.slice(), R: R.slice() });
+  });
+  holdWake(false);
+  if (!result || job !== state.jobId) return;
+  state.inst = result;
+  state.separated = true;
+  const secs = (performance.now() - t0) / 1000;
+  setStatus('人聲分離完成', 1, `花了 ${fmtTime(secs)}，現在可以調整人聲與伴奏比例`, 'done');
+  const pos = curPos();
+  await loadIntoEngine(pos);
+  applyGains(false);
+  setMixControlsEnabled(true);
+  resetExport();
+}
+
+// ---------------- import ----------------
+async function decodeFile(file) {
+  const ab = await file.arrayBuffer();
+  const off = new OfflineAudioContext(2, 1, SR);
+  const buf = await new Promise((res, rej) => {
+    const p = off.decodeAudioData(ab, res, rej);
+    if (p && p.then) p.then(res, rej);
+  });
+  const L = buf.getChannelData(0).slice();
+  const R = buf.numberOfChannels > 1 ? buf.getChannelData(1).slice() : L.slice();
+  return [L, R];
+}
+
+async function importFile(file) {
+  if (!file) return;
+  pause();
+  state.jobId++;
+  const job = state.jobId;
+  if (worker && !state.separated && workerReady) {
+    // a separation may be running for the previous song: restart the worker
+    worker.terminate(); worker = null; workerReady = null;
+  }
+  state.name = file.name.replace(/\.[^.]+$/, '');
+  state.inst = null; state.separated = false; state.pos = 0; sepProgress = 0;
+  state.voc = 0; state.instVol = 1;
+  $('vocVol').value = 0; $('instVol').value = 100; $('vocOut').value = '0%'; $('instOut').value = '100%';
+  setRangeFill($('vocVol')); setRangeFill($('instVol'));
+  $('songName').textContent = file.name;
+  for (const id of ['songCard', 'keyCard', 'mixCard', 'exportCard']) $(id).classList.remove('hidden');
+  $('importCard').classList.add('hidden');
+  setMixControlsEnabled(false);
+  resetExport();
+  setStatus('讀取檔案中…', null, '');
+  try {
+    state.mix = await decodeFile(file);
+  } catch (e) {
+    setStatus('無法讀取這個檔案', 0, '請換成 MP3、M4A、WAV 或 FLAC 格式再試一次', 'error');
+    return;
+  }
+  if (job !== state.jobId) return;
+  state.duration = state.mix[0].length / SR;
+  $('tDur').textContent = fmtTime(state.duration);
+  computePeaks(); drawWave(); drawPlayhead();
+  await loadIntoEngine(0);
+  separate(job);
+}
+
+// ---------------- export ----------------
+let exportBlob = null, exportName = '';
+function resetExport() {
+  exportBlob = null;
+  $('exportDone').classList.add('hidden');
+  $('exportStatus').classList.add('hidden');
+  $('exportBtn').disabled = false;
+}
+
+async function renderMix(onProgress) {
+  const [mL, mR] = state.mix;
+  const [iL, iR] = state.inst || state.mix;
+  const { a, b } = mixGains();
+  const n = mL.length;
+  if (state.semitones === 0) {
+    const L = new Float32Array(n), R = new Float32Array(n);
+    for (let i = 0; i < n; i++) { L[i] = a * mL[i] + b * iL[i]; R[i] = a * mR[i] + b * iR[i]; }
+    onProgress(1);
+    return [L, R];
+  }
+  // pitch shift offline with the same engine used for preview
+  const tail = Math.round(SR * 1.0);
+  const off = new OfflineAudioContext(4, n + tail, SR);
+  const node = await SignalsmithStretch(off, { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [4] });
+  await node.addBuffers([mL, mR, iL, iR]);
+  // the node compensates its own latency when started at output time 0 (measured: < 2 ms offset)
+  node.schedule({ output: 0, active: true, input: 0, rate: 1, semitones: state.semitones });
+  node.connect(off.destination);
+  const tick = setInterval(() => onProgress(Math.min(0.99, (off.currentTime || 0) / ((n + tail) / SR))), 200);
+  const out = await off.startRendering();
+  clearInterval(tick);
+  onProgress(1);
+  const ch = [0, 1, 2, 3].map((c) => out.getChannelData(c));
+  const L = new Float32Array(n), R = new Float32Array(n);
+  for (let i = 0; i < n; i++) { L[i] = a * ch[0][i] + b * ch[2][i]; R[i] = a * ch[1][i] + b * ch[3][i]; }
+  return [L, R];
+}
+
+function encode(format, chans, onProgress) {
+  return new Promise((resolve, reject) => {
+    const w = new Worker(new URL('./encode-worker.js', import.meta.url), { type: 'module' });
+    w.onmessage = (e) => {
+      if (e.data.type === 'progress') onProgress(e.data.p);
+      else if (e.data.type === 'done') { w.terminate(); resolve(e.data.blob); }
+      else { w.terminate(); reject(new Error(e.data.message)); }
+    };
+    w.onerror = (e) => { w.terminate(); reject(new Error(e.message || 'encode failed')); };
+    w.postMessage({ format, chans, sampleRate: SR }, chans.map((c) => c.buffer));
+  });
+}
+
+function exportLabel() {
+  const parts = [];
+  if (state.separated) {
+    const v = Math.round(state.voc * 100), i = Math.round(state.instVol * 100);
+    if (v === 0 && i > 0) parts.push('伴奏');
+    else if (i === 0) parts.push('人聲');
+    else if (v !== i) parts.push(`人聲${v}`);
+  }
+  if (state.semitones) parts.push(state.semitones > 0 ? `+${state.semitones}` : `${state.semitones}`);
+  return parts.length ? ` (${parts.join(' ')})` : '';
+}
+
+async function doExport() {
+  $('exportBtn').disabled = true;
+  $('exportDone').classList.add('hidden');
+  $('exportStatus').classList.remove('hidden');
+  const set = (t, p) => { $('exportText').textContent = t; $('exportPct').textContent = `${Math.round(p * 100)}%`; $('exportBar').style.width = `${p * 100}%`; };
+  try {
+    set(state.semitones ? '轉調運算中' : '混音中', 0);
+    let [L, R] = await renderMix((p) => set(state.semitones ? '轉調運算中' : '混音中', p * 0.6));
+    let peak = 0;
+    for (let i = 0; i < L.length; i++) { const v = Math.max(Math.abs(L[i]), Math.abs(R[i])); if (v > peak) peak = v; }
+    if (peak > 0.999) { const k = 0.98 / peak; for (let i = 0; i < L.length; i++) { L[i] *= k; R[i] *= k; } }
+    set('編碼中', 0.6);
+    const ext = { wav24: 'wav', flac: 'flac', mp3: 'mp3' }[state.format];
+    exportBlob = await encode(state.format, [L, R], (p) => set('編碼中', 0.6 + p * 0.4));
+    exportName = `${state.name}${exportLabel()}.${ext}`;
+    set(`完成：${(exportBlob.size / 1048576).toFixed(1)} MB`, 1);
+    const a = $('dlLink');
+    if (a.href) URL.revokeObjectURL(a.href);
+    a.href = URL.createObjectURL(exportBlob);
+    a.download = exportName;
+    a.textContent = `下載「${exportName}」`;
+    $('shareBtn').classList.toggle('hidden', !(navigator.canShare && navigator.canShare({ files: [new File([exportBlob], exportName, { type: exportBlob.type })] })));
+    $('exportDone').classList.remove('hidden');
+  } catch (e) {
+    set(`匯出失敗：${e.message || e}`, 0);
+  }
+  $('exportBtn').disabled = false;
+}
+
+// ---------------- events ----------------
+function bind() {
+  $('fileInput').addEventListener('change', (e) => { importFile(e.target.files[0]); e.target.value = ''; });
+  const drop = $('drop');
+  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); importFile(e.dataTransfer.files[0]); });
+  $('changeBtn').addEventListener('click', () => $('fileInput').click());
+
+  $('playBtn').addEventListener('click', () => (state.playing ? pause() : play()));
+  $('backBtn').addEventListener('click', () => seek(curPos() - 10));
+  $('fwdBtn').addEventListener('click', () => seek(curPos() + 10));
+  const ww = $('waveWrap');
+  const seekFromEvent = (e) => { const r = ww.getBoundingClientRect(); seek(((e.clientX - r.left) / r.width) * state.duration); };
+  let dragging = false;
+  ww.addEventListener('pointerdown', (e) => { dragging = true; ww.setPointerCapture(e.pointerId); seekFromEvent(e); });
+  ww.addEventListener('pointermove', (e) => { if (dragging) seekFromEvent(e); });
+  ww.addEventListener('pointerup', () => { dragging = false; });
+
+  $('keyUp').addEventListener('click', () => setKey(state.semitones + 1));
+  $('keyDown').addEventListener('click', () => setKey(state.semitones - 1));
+  $('keyReset').addEventListener('click', () => setKey(0));
+
+  const onVol = () => {
+    state.voc = $('vocVol').value / 100; state.instVol = $('instVol').value / 100;
+    $('vocOut').value = `${$('vocVol').value}%`; $('instOut').value = `${$('instVol').value}%`;
+    setRangeFill($('vocVol')); setRangeFill($('instVol'));
+    applyGains(false); markPreset(); resetExport();
+  };
+  $('vocVol').addEventListener('input', onVol);
+  $('instVol').addEventListener('input', onVol);
+  for (const b of document.querySelectorAll('#presets .chip')) {
+    b.addEventListener('click', () => { $('vocVol').value = b.dataset.v; $('instVol').value = b.dataset.i; onVol(); });
+  }
+  for (const b of document.querySelectorAll('#fmtSeg button')) {
+    b.addEventListener('click', () => {
+      state.format = b.dataset.f;
+      for (const o of document.querySelectorAll('#fmtSeg button')) { o.classList.toggle('on', o === b); o.setAttribute('aria-checked', o === b); }
+      resetExport();
+    });
+  }
+  $('exportBtn').addEventListener('click', doExport);
+  $('shareBtn').addEventListener('click', async () => {
+    try { await navigator.share({ files: [new File([exportBlob], exportName, { type: exportBlob.type })], title: exportName }); } catch (e) { /* cancelled */ }
+  });
+  window.addEventListener('resize', () => { drawWave(); drawPlayhead(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && wakeLock === null && sepProgress > 0 && sepProgress < 1) holdWake(true); });
+  setRangeFill($('vocVol')); setRangeFill($('instVol'));
+  updateKeyUI();
+}
+
+bind();
+
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('sw.js').then((reg) => {
+    // first visit: reload once so the page is cross-origin isolated (faster processing)
+    if (!self.crossOriginIsolated && !sessionStorage.getItem('coi-reloaded')) {
+      const go = () => { sessionStorage.setItem('coi-reloaded', '1'); location.reload(); };
+      if (navigator.serviceWorker.controller) go();
+      else navigator.serviceWorker.addEventListener('controllerchange', go, { once: true });
+    }
+  }).catch(() => {});
+}
+
+// test hooks
+window.__app = { state, importFile, play, pause, setKey, doExport, get exportBlob() { return exportBlob; } };

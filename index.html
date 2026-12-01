@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#26262a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="伴奏工作室">
+<title>伴奏工作室 · Rayson Music</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<main class="wrap">
+  <header class="brand">
+    <div class="eyebrow">RAYSON MUSIC</div>
+    <h1>伴奏工作室</h1>
+    <p class="sub">消人聲　·　轉調　·　高音質匯出</p>
+    <div class="rule"></div>
+  </header>
+
+  <section id="importCard" class="card import">
+    <label class="drop" id="drop">
+      <input type="file" id="fileInput" accept="audio/*,video/mp4,.mp3,.m4a,.wav,.flac,.aac,.ogg,.mp4">
+      <span class="drop-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="28" height="28"><path d="M9 18V5l12-2v13" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="6" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="18" cy="16" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+      </span>
+      <span class="drop-title" id="dropTitle">選擇音樂檔案</span>
+      <span class="drop-hint">MP3、M4A、WAV、FLAC 等格式，檔案只在你的裝置上處理</span>
+    </label>
+  </section>
+
+  <section id="songCard" class="card hidden">
+    <div class="song-head">
+      <div class="song-meta">
+        <div class="label">NOW EDITING</div>
+        <div class="song-name" id="songName">—</div>
+      </div>
+      <button class="ghost small" id="changeBtn">換一首</button>
+    </div>
+
+    <div class="status" id="statusBox">
+      <div class="status-row">
+        <span id="statusText">準備中…</span>
+        <span id="statusPct"></span>
+      </div>
+      <div class="bar"><div class="bar-fill" id="statusBar"></div></div>
+      <div class="status-note" id="statusNote"></div>
+    </div>
+
+    <div class="wave-wrap" id="waveWrap">
+      <canvas id="wave"></canvas>
+      <div class="playhead" id="playhead"></div>
+    </div>
+    <div class="times"><span id="tCur">0:00</span><span id="tDur">0:00</span></div>
+
+    <div class="transport">
+      <button class="icon-btn" id="backBtn" aria-label="倒退 10 秒">
+        <svg viewBox="0 0 24 24" width="22" height="22"><path d="M11 6l-6 6 6 6M19 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+      </button>
+      <button class="play" id="playBtn" aria-label="播放">
+        <svg id="icPlay" viewBox="0 0 24 24" width="30" height="30"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
+        <svg id="icPause" class="hidden" viewBox="0 0 24 24" width="30" height="30"><path d="M7 5h4v14H7zM13 5h4v14h-4z" fill="currentColor"/></svg>
+      </button>
+      <button class="icon-btn" id="fwdBtn" aria-label="快轉 10 秒">
+        <svg viewBox="0 0 24 24" width="22" height="22"><path d="M13 6l6 6-6 6M5 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+      </button>
+    </div>
+  </section>
+
+  <section id="keyCard" class="card hidden">
+    <div class="card-title"><span class="num">01</span><span>調性</span><span class="en">KEY</span></div>
+    <div class="key">
+      <button class="round" id="keyDown" aria-label="降半音">−</button>
+      <div class="key-val">
+        <div class="key-num" id="keyNum">0</div>
+        <div class="key-label" id="keyLabel">原調</div>
+      </div>
+      <button class="round" id="keyUp" aria-label="升半音">+</button>
+    </div>
+    <div class="key-foot"><button class="ghost small" id="keyReset">回到原調</button></div>
+  </section>
+
+  <section id="mixCard" class="card hidden">
+    <div class="card-title"><span class="num">02</span><span>人聲 / 伴奏</span><span class="en">MIX</span></div>
+    <div class="chips" id="presets">
+      <button data-v="0" data-i="100" class="chip">純伴奏</button>
+      <button data-v="25" data-i="100" class="chip">留一點導唱</button>
+      <button data-v="100" data-i="100" class="chip">原曲</button>
+      <button data-v="100" data-i="0" class="chip">只有人聲</button>
+    </div>
+    <div class="slider-row">
+      <label for="vocVol">人聲</label>
+      <input type="range" id="vocVol" min="0" max="100" value="0">
+      <output id="vocOut">0%</output>
+    </div>
+    <div class="slider-row">
+      <label for="instVol">伴奏</label>
+      <input type="range" id="instVol" min="0" max="100" value="100">
+      <output id="instOut">100%</output>
+    </div>
+    <div class="mix-note" id="mixNote">人聲分離完成後就能調整，分離期間先播放原曲。</div>
+  </section>
+
+  <section id="exportCard" class="card hidden">
+    <div class="card-title"><span class="num">03</span><span>匯出</span><span class="en">EXPORT</span></div>
+    <div class="seg" id="fmtSeg" role="radiogroup">
+      <button data-f="wav24" class="on" role="radio">WAV<small>24-bit 無損</small></button>
+      <button data-f="flac" role="radio">FLAC<small>無損壓縮</small></button>
+      <button data-f="mp3" role="radio">MP3<small>320 kbps</small></button>
+    </div>
+    <button class="primary" id="exportBtn">匯出目前的設定</button>
+    <div class="export-status hidden" id="exportStatus">
+      <div class="status-row"><span id="exportText"></span><span id="exportPct"></span></div>
+      <div class="bar"><div class="bar-fill" id="exportBar"></div></div>
+    </div>
+    <div class="export-done hidden" id="exportDone">
+      <a class="primary link" id="dlLink" download>下載檔案</a>
+      <button class="ghost" id="shareBtn">分享 / 存到檔案</button>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <div class="rule"></div>
+    <p>瑞森音樂企劃有限公司　RAYSON MUSIC</p>
+    <p class="tiny">人聲分離模型：UVR MDX-Net　·　轉調：Signalsmith Stretch<br>請只處理你有權使用的音樂</p>
+  </footer>
+</main>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
