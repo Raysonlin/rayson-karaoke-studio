@@ -285,7 +285,12 @@ async function separate(job) {
   store.del(GUARD_KEY);
   if (job !== state.jobId) return;
   const engineName = backend === 'webgpu' ? 'GPU 加速' : (self.crossOriginIsolated ? 'CPU 多執行緒' : 'CPU');
-  setStatus('人聲分離中', 0, `使用 ${engineName}，處理期間請保持畫面開啟`);
+  const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const IOS_OTHER_BROWSER = IS_IOS && /CriOS|FxiOS|EdgiOS|OPiOS|Line\/|FBAN|Instagram/i.test(navigator.userAgent);
+  const tip = backend === 'webgpu' ? '' : IOS_OTHER_BROWSER
+    ? '。iPhone 上的 Chrome 等瀏覽器不能用 GPU，改用 Safari 開啟會快很多'
+    : IS_IOS ? '。更新到 iOS 26 以上的 Safari 可以用 GPU 加速，會快很多' : '';
+  setStatus('人聲分離中', 0, `使用 ${engineName}，處理期間請保持畫面開啟${tip}`);
   holdWake(true);
   store.set(GUARD_KEY, backend);
   const [L, R] = state.mix;
@@ -299,7 +304,7 @@ async function separate(job) {
         sepProgress = m.p; drawWave();
         const el = (performance.now() - t0) / 1000;
         const left = m.p > 0.02 ? el / m.p - el : null;
-        setStatus('人聲分離中', m.p, `使用 ${engineName}` + (left != null ? `，大約還要 ${fmtTime(left)}` : '，正在估算時間…') + '，請保持畫面開啟');
+        setStatus('人聲分離中', m.p, `使用 ${engineName}` + (left != null ? `，大約還要 ${fmtTime(left)}` : '，正在估算時間…') + '，請保持畫面開啟' + tip);
       } else if (m.type === 'done') resolve([m.L, m.R]);
       else if (m.type === 'error') { setStatus('分離失敗', 0, m.message, 'error'); resolve(null); }
     };
@@ -516,7 +521,7 @@ function bind() {
 
 bind();
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.3.1';
 document.getElementById('appVersion').textContent = `v${APP_VERSION}`;
 // If an older cached copy of the app is running, clear the caches and reload once.
 (async () => {
