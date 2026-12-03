@@ -1,4 +1,5 @@
 import SignalsmithStretch from '../vendor/SignalsmithStretch.mjs';
+import { keyName } from './key.js';
 
 const SR = 44100;
 const mu = (f) => new URL(`../models/${f}`, import.meta.url).href;
@@ -169,7 +170,32 @@ function markPreset() {
 function updateKeyUI() {
   const s = state.semitones;
   $('keyNum').textContent = s > 0 ? `+${s}` : `${s}`;
-  $('keyLabel').textContent = s === 0 ? '原調' : s > 0 ? `升 ${s} 個半音` : `降 ${-s} 個半音`;
+  const shift = s === 0 ? '原調' : s > 0 ? `升 ${s} 個半音` : `降 ${-s} 個半音`;
+  const k = state.key;
+  $('keyLabel').textContent = k && s !== 0 ? `${shift} · ${keyName(k.tonic + s, k.minor)}` : shift;
+}
+
+// detect the song's original key in a worker (pitch-class profile + key-profile matching)
+let keyWorker = null;
+function detectSongKey(job) {
+  state.key = null;
+  $('keyOrigVal').textContent = '偵測中…';
+  updateKeyUI();
+  try {
+    if (!keyWorker) keyWorker = new Worker(new URL('./key-worker.js', import.meta.url), { type: 'module' });
+    keyWorker.onmessage = (e) => {
+      if (e.data.id !== job || job !== state.jobId) return;
+      const k = e.data.key;
+      if (!k) { $('keyOrigVal').textContent = '無法判斷'; return; }
+      state.key = k;
+      // close call between two keys (usually relative major / minor): show both
+      const alt = k.margin < 0.03 ? `<span class="key-orig-alt">（也可能是 ${keyName(k.alt.tonic, k.alt.minor)}）</span>` : '';
+      $('keyOrigVal').innerHTML = `${keyName(k.tonic, k.minor)}${alt}`;
+      updateKeyUI();
+    };
+    const L = state.mix[0].slice(), R = state.mix[1].slice();
+    keyWorker.postMessage({ id: job, L, R }, [L.buffer, R.buffer]);
+  } catch (e) { $('keyOrigVal').textContent = '無法判斷'; }
 }
 
 function setKey(s) {
@@ -444,7 +470,7 @@ async function importFile(file) {
   }
   state.name = file.name.replace(/\.[^.]+$/, '');
   state.fileId = `${file.name}|${file.size}|${file.lastModified || 0}`.replace(/\|/g, '/');
-  state.inst = null; state.separated = false; state.pos = 0; sepProgress = 0;
+  state.inst = null; state.separated = false; state.pos = 0; sepProgress = 0; state.key = null;
   state.voc = 0; state.instVol = 1;
   $('vocVol').value = 0; $('instVol').value = 100; $('vocOut').value = '0%'; $('instOut').value = '100%';
   setRangeFill($('vocVol')); setRangeFill($('instVol'));
@@ -464,6 +490,7 @@ async function importFile(file) {
   state.duration = state.mix[0].length / SR;
   $('tDur').textContent = fmtTime(state.duration);
   computePeaks(); drawWave(); drawPlayhead();
+  detectSongKey(job);
   await loadIntoEngine(0);
   separate(job);
 }
@@ -640,7 +667,7 @@ function bind() {
 
 bind();
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 document.getElementById('appVersion').textContent = `v${APP_VERSION}`;
 // If an older cached copy of the app is running, clear the caches and reload once.
 (async () => {

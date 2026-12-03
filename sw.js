@@ -1,7 +1,7 @@
 // Offline fallback cache + cross-origin isolation headers (enables multi-threaded processing).
-const CACHE = 'rayson-studio-v5';
+const CACHE = 'rayson-studio-v6';
 const SHELL = [
-  './', 'index.html', 'css/style.css', 'js/app.js', 'js/fft.js', 'js/sep-worker.js', 'js/encoders.js', 'js/encode-worker.js',
+  './', 'index.html', 'css/style.css', 'js/app.js', 'js/fft.js', 'js/key.js', 'js/key-worker.js', 'js/sep-worker.js', 'js/encoders.js', 'js/encode-worker.js',
   'vendor/SignalsmithStretch.mjs', 'vendor/lamejs.mjs', 'vendor/ort.webgpu.min.mjs',
   'vendor/ort-wasm-simd-threaded.asyncify.mjs', 'vendor/ort-wasm-simd-threaded.asyncify.wasm',
   'manifest.webmanifest', 'version.json', 'icon.svg', 'icon-192.png', 'icon-512.png',
