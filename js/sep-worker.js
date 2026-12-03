@@ -255,7 +255,7 @@ async function fetchModel(url, label) {
     if (done) break;
     if (got + value.length > out.length) { const nb = new Uint8Array((got + value.length) * 1.5); nb.set(out.subarray(0, got)); out = nb; }
     out.set(value, got); got += value.length;
-    if (total) self.postMessage({ type: 'download', p: got / total, label, mb: Math.round(total / 1e6) });
+    if (total) self.postMessage({ type: 'download', p: Math.min(0.99, got / total), label, mb: spec.mb || Math.round(total / 1e6) });
   }
   const model = got === out.length ? out : out.slice(0, got);
   if (cache) { try { await cache.put(url, new Response(model)); } catch (e) { /* quota */ } }
