@@ -75,15 +75,15 @@
     <div class="mode-row">
       <label for="modeSel">處理方式</label>
       <select id="modeSel">
-        <option value="auto">自動（建議）</option>
-        <option value="gpu16">GPU 加速・半精度（最快）</option>
-        <option value="gpu32">GPU 加速・全精度（相容性較好）</option>
-        <option value="cpu">CPU 多執行緒（較慢）</option>
-        <option value="cpu1">CPU 單執行緒（最省記憶體，最慢）</option>
-        <option value="quick">快速模式（幾秒完成，音質較差）</option>
+        <option value="auto">自動（建議：手機用極速 AI，電腦用最高音質）</option>
+        <option value="fast">極速 AI（最快，音質不錯）</option>
+        <option value="bal">平衡（約快 3 倍，音質好）</option>
+        <option value="hq">最高音質（最慢，建議電腦用）</option>
+        <option value="hqcpu">最高音質・只用 CPU（GPU 有問題時用）</option>
+        <option value="quick">快速模式（非 AI，音質較差）</option>
       </select>
     </div>
-    <div class="mode-hint">換方式會重新分離目前這首歌。</div>
+    <div class="mode-hint">換方式會重新分離目前這首歌；同一首歌處理過的結果會保留，不用再等一次。</div>
   </section>
 
   <section id="keyCard" class="card hidden">
@@ -141,7 +141,7 @@
   <footer class="foot">
     <div class="rule"></div>
     <p>瑞森音樂企劃有限公司　RAYSON MUSIC</p>
-    <p class="tiny">人聲分離模型：UVR MDX-Net　·　轉調：Signalsmith Stretch<br>請只處理你有權使用的音樂　·　<span id="appVersion"></span></p>
+    <p class="tiny">人聲分離模型：Spleeter、UVR MDX-Net　·　轉調：Signalsmith Stretch<br>請只處理你有權使用的音樂　·　<span id="appVersion"></span></p>
   </footer>
 </main>
 <script type="module" src="js/app.js"></script>

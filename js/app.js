@@ -1,8 +1,14 @@
 import SignalsmithStretch from '../vendor/SignalsmithStretch.mjs';
 
 const SR = 44100;
-const MODEL_URL = new URL('../models/inst_hq3_dyn.onnx', import.meta.url).href;
-const MODEL_GPU_URL = new URL('../models/inst_hq3_dyn_fp16.onnx', import.meta.url).href;
+const mu = (f) => new URL(`../models/${f}`, import.meta.url).href;
+// fast = Spleeter 2-stems (about 13x faster than hq), bal = UVR MDX-Net 9482 (about 3x faster), hq = UVR MDX-Net Inst HQ 3
+const MODELS = {
+  fast: { kind: 'spleeter', cpu: mu('spleeter2_h.onnx'), mb: 39, name: '極速 AI' },
+  bal: { kind: 'mdx', dimF: 2048, comp: 1.035, out: 'voc', cpu: mu('voc9482_dyn_h.onnx'), gpu: mu('voc9482_dyn_fp16.onnx'), mb: 15, name: '平衡' },
+  hq: { kind: 'mdx', dimF: 3072, comp: 1.022, out: 'inst', cpu: mu('inst_hq3_dyn.onnx'), gpu: mu('inst_hq3_dyn_fp16.onnx'), mb: 64, mbGpu: 33, name: '最高音質' },
+};
+const ALL_MODEL_URLS = Object.values(MODELS).flatMap((m) => [m.cpu, m.gpu].filter(Boolean));
 const IS_MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const VENDOR_URL = new URL('../vendor/', import.meta.url).href;
 
@@ -212,10 +218,21 @@ function drawPlayhead() {
 }
 
 // ---------------- model + separation ----------------
-let worker = null, workerReady = null, gpuPrecision = '', activeMode = 'auto';
+let worker = null, workerReady = null, gpuPrecision = '', activeMode = 'auto', singleThread = false;
 let sepNotes = [];
 const MODE_KEY = 'rk-mode';
-const userMode = () => store.get(MODE_KEY) || 'auto';
+const MODE_ALIAS = { gpu16: 'hq', gpu32: 'hq', cpu: 'hqcpu', cpu1: 'hqcpu' }; // values from v1.4
+const MODE_VALUES = ['auto', 'fast', 'bal', 'hq', 'hqcpu', 'quick'];
+const userMode = () => { const m = store.get(MODE_KEY) || 'auto'; const v = MODE_ALIAS[m] || m; return MODE_VALUES.includes(v) ? v : 'auto'; };
+// what a mode actually runs: model key + backend preference
+function resolveMode(mode, level) {
+  if (mode === 'auto') mode = IS_MOBILE ? 'fast' : 'hq';
+  if (mode === 'quick') return { model: 'hq', pref: 'quick' };
+  if (mode === 'fast') return { model: 'fast', pref: 'cpu' };
+  if (mode === 'hqcpu') return { model: 'hq', pref: 'cpu' };
+  return { model: mode, pref: level >= 1 ? 'cpu' : 'auto' };
+}
+let activeModel = 'hq';
 
 // Crash guard: if the page died while loading/running a backend last time
 // (e.g. a phone ran out of memory), don't try that backend again.
@@ -246,14 +263,14 @@ function startWorker() {
     setStatus('準備人聲分離…', null, '');
     worker = new Worker(new URL('./sep-worker.js', import.meta.url), { type: 'module' });
     const level = +store.get(LEVEL_KEY) || 0;
-    let mode = userMode();
-    if (mode === 'auto') mode = ['auto', 'cpu', 'cpu1'][Math.min(2, level)];
-    activeMode = mode;
-    const threads = self.crossOriginIsolated && mode !== 'cpu1' ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1)) : 1;
+    const { model, pref } = resolveMode(userMode(), level);
+    activeMode = pref; activeModel = model;
+    singleThread = !self.crossOriginIsolated || level >= 2;
+    const threads = singleThread ? 1 : Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
     return await new Promise((resolve, reject) => {
       worker.onmessage = (e) => {
         const m = e.data;
-        if (m.type === 'download') setStatus(dlLabel, m.p, `約 ${m.label === 'webgpu' ? 32 : 64} MB，下載後會存在裝置上，下次不用再下載`);
+        if (m.type === 'download') setStatus(dlLabel, m.p, `約 ${m.mb} MB，下載後會存在裝置上，下次不用再下載`);
         else if (m.type === 'stage' && m.stage === 'try') { store.set(GUARD_KEY, m.backend); setStage(`${m.backend} 下載模型`); }
         else if (m.type === 'stage' && m.stage === 'session') { setStage(`${m.backend} 建立模型`); setStatus('載入模型…', null, ''); }
         else if (m.type === 'note') sepNotes.push(m.text);
@@ -263,8 +280,8 @@ function startWorker() {
       };
       worker.onerror = (e) => { store.del(GUARD_KEY); reject(new Error(e.message || '背景工作啟動失敗')); };
       worker.postMessage({
-        cmd: 'init', wasmPaths: VENDOR_URL, mode, threads,
-        models: { gpu: MODEL_GPU_URL, cpu: MODEL_URL },
+        cmd: 'init', wasmPaths: VENDOR_URL, backendPref: pref, threads,
+        model: MODELS[model], keep: ALL_MODEL_URLS,
         segment: IS_MOBILE ? 64 : 256,
       });
     });
@@ -272,6 +289,51 @@ function startWorker() {
   workerReady.catch(() => { workerReady = null; });
   return workerReady;
 }
+
+// ---------------- result cache (same song + same model is never processed twice) ----------------
+const resultCache = (() => {
+  const MAX = 3;
+  let dbp = null;
+  const db = () => dbp || (dbp = new Promise((res, rej) => {
+    const r = indexedDB.open('rayson-results', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('r');
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  }));
+  const tx = async (mode, fn) => {
+    const d = await db();
+    return new Promise((res, rej) => {
+      const t = d.transaction('r', mode); const st = t.objectStore('r');
+      let out; Promise.resolve(fn(st)).then((v) => { out = v; });
+      t.oncomplete = () => res(out); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+    });
+  };
+  const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  return {
+    async get(key) {
+      try { const v = await tx('readonly', (st) => req(st.get(key))); return v && v.L ? [v.L, v.R] : null; } catch (e) { return null; }
+    },
+    async put(key, L, R) {
+      try {
+        await tx('readwrite', async (st) => {
+          const keys = await req(st.getAllKeys());
+          const metas = [];
+          for (const k of keys) if (k !== key) metas.push(k);
+          // keys carry their timestamp first: drop the oldest beyond MAX - 1
+          metas.sort();
+          for (const k of metas.slice(0, Math.max(0, metas.length - (MAX - 1)))) st.delete(k);
+          st.put({ L, R }, key);
+        });
+      } catch (e) { /* storage full or unavailable */ }
+    },
+    async find(suffix) {
+      try {
+        const keys = await tx('readonly', (st) => req(st.getAllKeys()));
+        return keys.find((k) => k.endsWith(suffix)) || null;
+      } catch (e) { return null; }
+    },
+  };
+})();
+const resultSuffix = (model, pref) => `|${state.fileId}|${pref === 'quick' ? 'quick' : model}`;
 
 let wakeLock = null;
 async function holdWake(on) {
@@ -282,6 +344,18 @@ async function holdWake(on) {
 }
 
 async function separate(job) {
+  // already separated this song with this model before?
+  const want = resolveMode(userMode(), +store.get(LEVEL_KEY) || 0);
+  const suffix = resultSuffix(want.model, want.pref);
+  const hitKey = state.fileId ? await resultCache.find(suffix) : null;
+  if (hitKey) {
+    const hit = await resultCache.get(hitKey);
+    if (hit && hit[0].length === state.mix[0].length && job === state.jobId) {
+      await finishSeparation(hit, '這首歌之前處理過，直接使用上次的結果');
+      return;
+    }
+  }
+  if (job !== state.jobId) return;
   let backend;
   try {
     backend = await startWorker();
@@ -291,13 +365,13 @@ async function separate(job) {
   }
   store.del(GUARD_KEY);
   if (job !== state.jobId) return;
-  const engineName = backend === 'quick' ? '快速模式' : backend === 'webgpu' ? `GPU 加速${gpuPrecision}` : (self.crossOriginIsolated && activeMode !== 'cpu1' ? 'CPU 多執行緒' : 'CPU 單執行緒');
+  const engineName = backend === 'quick' ? '快速模式（非 AI）' : `${MODELS[activeModel].name}・` + (backend === 'webgpu' ? `GPU 加速${gpuPrecision}` : (singleThread ? 'CPU 單執行緒' : 'CPU 多執行緒'));
   const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const IOS_OTHER_BROWSER = IS_IOS && /CriOS|FxiOS|EdgiOS|OPiOS|Line\/|FBAN|Instagram/i.test(navigator.userAgent);
   const why = sepNotes.length ? `（${sepNotes[sepNotes.length - 1]}）` : '';
-  const tip = backend !== 'wasm' ? '' : IOS_OTHER_BROWSER
-    ? `${why}。iPhone 上的 Chrome 不能用 GPU，改用 Safari 或選「快速模式」會快很多`
-    : `${why}。覺得太慢，可以在下方「處理方式」改選 GPU 或快速模式`;
+  const tip = backend !== 'wasm' || activeModel === 'fast' ? '' : IOS_OTHER_BROWSER
+    ? `${why}。iPhone 上的 Chrome 不能用 GPU，覺得太慢可以在下方「處理方式」改選「極速 AI」`
+    : `${why}。覺得太慢，可以在下方「處理方式」改選「極速 AI」`;
   setStatus('人聲分離中', 0, `使用 ${engineName}，處理期間請保持畫面開啟${tip}`);
   holdWake(true);
   store.set(GUARD_KEY, backend);
@@ -329,10 +403,16 @@ async function separate(job) {
   store.del(GUARD_KEY);
   holdWake(false);
   if (!result || job !== state.jobId) return;
+  const secs = (performance.now() - t0) / 1000;
+  if (state.fileId) resultCache.put(`${Date.now()}${suffix}`, result[0], result[1]);
+  await finishSeparation(result, `花了 ${fmtTime(secs)}，現在可以調整人聲與伴奏比例`);
+}
+
+async function finishSeparation(result, note) {
   state.inst = result;
   state.separated = true;
-  const secs = (performance.now() - t0) / 1000;
-  setStatus('人聲分離完成', 1, `花了 ${fmtTime(secs)}，現在可以調整人聲與伴奏比例`, 'done');
+  sepProgress = 1; drawWave();
+  setStatus('人聲分離完成', 1, note, 'done');
   const pos = curPos();
   await loadIntoEngine(pos);
   applyGains(false);
@@ -363,6 +443,7 @@ async function importFile(file) {
     worker.terminate(); worker = null; workerReady = null;
   }
   state.name = file.name.replace(/\.[^.]+$/, '');
+  state.fileId = `${file.name}|${file.size}|${file.lastModified || 0}`.replace(/\|/g, '/');
   state.inst = null; state.separated = false; state.pos = 0; sepProgress = 0;
   state.voc = 0; state.instVol = 1;
   $('vocVol').value = 0; $('instVol').value = 100; $('vocOut').value = '0%'; $('instOut').value = '100%';
@@ -559,7 +640,7 @@ function bind() {
 
 bind();
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 document.getElementById('appVersion').textContent = `v${APP_VERSION}`;
 // If an older cached copy of the app is running, clear the caches and reload once.
 (async () => {

@@ -70,3 +70,12 @@ export function makeFFT(N) {
     }
   };
 }
+
+// forward complex FFT for N = 2^k, same interface as makeFFT
+export function makeFFT2(N) {
+  const f = makeRadix2(N);
+  return function fft(re, im, outRe, outIm) {
+    outRe.set(re); outIm.set(im);
+    f(outRe, outIm);
+  };
+}
