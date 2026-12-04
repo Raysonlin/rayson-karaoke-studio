@@ -160,3 +160,5 @@ input[type=range]:disabled { opacity: .4; }
 .key-orig { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: center; gap: 12px; margin: -4px 0 14px; }
 .key-orig-val { font-size: 20px; color: var(--cream); letter-spacing: .1em; font-weight: 400; }
 .key-orig-alt { font-size: 12px; color: var(--muted-2); letter-spacing: .04em; }
+.key-fix { position: relative; border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 12px; color: var(--muted); letter-spacing: .1em; cursor: pointer; }
+.key-fix select { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; font-size: 16px; }

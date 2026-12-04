@@ -177,10 +177,32 @@ function updateKeyUI() {
 
 // detect the song's original key in a worker (pitch-class profile + key-profile matching)
 let keyWorker = null;
+const keyFixKey = () => `rk-key:${state.fileId}`;
+function showKey(k, alt) {
+  $('keyOrigVal').innerHTML = `${keyName(k.tonic, k.minor)}${alt || ''}`;
+  $('keyFix').value = `${k.tonic},${k.minor ? 1 : 0}`;
+  updateKeyUI();
+}
+function fillKeyFix() {
+  const sel = $('keyFix');
+  if (sel.options.length) return;
+  sel.add(new Option('選擇正確的原調', '', true, false)); sel.options[0].disabled = true;
+  for (const minor of [false, true]) for (let t = 0; t < 12; t++) sel.add(new Option(keyName(t, minor), `${t},${minor ? 1 : 0}`));
+}
 function detectSongKey(job) {
   state.key = null;
+  fillKeyFix();
+  $('keyFix').value = '';
   $('keyOrigVal').textContent = '偵測中…';
   updateKeyUI();
+  // the person corrected this song's key before
+  const saved = store.get(keyFixKey());
+  if (saved) {
+    const [t, m] = saved.split(',').map(Number);
+    state.key = { tonic: t, minor: !!m, manual: true };
+    showKey(state.key, '<span class="key-orig-alt">（你設定的）</span>');
+    return;
+  }
   try {
     if (!keyWorker) keyWorker = new Worker(new URL('./key-worker.js', import.meta.url), { type: 'module' });
     keyWorker.onmessage = (e) => {
@@ -189,9 +211,8 @@ function detectSongKey(job) {
       if (!k) { $('keyOrigVal').textContent = '無法判斷'; return; }
       state.key = k;
       // close call between two keys (usually relative major / minor): show both
-      const alt = k.margin < 0.03 ? `<span class="key-orig-alt">（也可能是 ${keyName(k.alt.tonic, k.alt.minor)}）</span>` : '';
-      $('keyOrigVal').innerHTML = `${keyName(k.tonic, k.minor)}${alt}`;
-      updateKeyUI();
+      const alt = k.margin < 0.05 ? `<span class="key-orig-alt">（也可能是 ${keyName(k.alt.tonic, k.alt.minor)}）</span>` : '';
+      showKey(k, alt);
     };
     const L = state.mix[0].slice(), R = state.mix[1].slice();
     keyWorker.postMessage({ id: job, L, R }, [L.buffer, R.buffer]);
@@ -629,6 +650,13 @@ function bind() {
   $('keyUp').addEventListener('click', () => setKey(state.semitones + 1));
   $('keyDown').addEventListener('click', () => setKey(state.semitones - 1));
   $('keyReset').addEventListener('click', () => setKey(0));
+  $('keyFix').addEventListener('change', (e) => {
+    if (!e.target.value) return;
+    const [t, m] = e.target.value.split(',').map(Number);
+    state.key = { tonic: t, minor: !!m, manual: true };
+    if (state.fileId) store.set(keyFixKey(), e.target.value);
+    showKey(state.key, '<span class="key-orig-alt">（你設定的）</span>');
+  });
 
   const onVol = () => {
     state.voc = $('vocVol').value / 100; state.instVol = $('instVol').value / 100;
@@ -667,7 +695,7 @@ function bind() {
 
 bind();
 
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.6.1';
 document.getElementById('appVersion').textContent = `v${APP_VERSION}`;
 // If an older cached copy of the app is running, clear the caches and reload once.
 (async () => {
